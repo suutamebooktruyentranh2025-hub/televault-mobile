@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Analyze & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.7'
+          channel: stable
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Run tests
+        run: flutter test
+
+      - name: Verify release notes extractor & TDLib script
+        run: |
+          set -euo pipefail
+          bash -n tool/fetch_tdlib.sh
+          # Verify clean exit under `set -u` for usage/invalid-arg path (trap regression guard).
+          ! bash tool/fetch_tdlib.sh __invalid_platform__ 2>/dev/null
+          node scripts/extract-release-notes.js --out "$RUNNER_TEMP/RELEASE_BODY.md"
+          test -s "$RUNNER_TEMP/RELEASE_BODY.md"
+          rm -f "$RUNNER_TEMP/RELEASE_BODY.md"
