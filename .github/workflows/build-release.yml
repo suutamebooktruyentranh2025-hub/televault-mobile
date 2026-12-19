@@ -176,12 +176,11 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
 
-  # Disabled by default until an iOS TDLib .xcframework is linked into ios/Runner.xcodeproj.
-  # Enable by setting Repository Variable ENABLE_IOS_RELEASE_BUILD=true once TDLib is linked.
+  # Enabled by default; set Repository Variable DISABLE_IOS_RELEASE_BUILD=true to skip iOS IPA builds.
   build-ios:
     name: Build (iOS SideStore IPA)
     needs: prepare-release
-    if: ${{ !cancelled() && vars.ENABLE_IOS_RELEASE_BUILD == 'true' && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') }}
+    if: ${{ !cancelled() && vars.DISABLE_IOS_RELEASE_BUILD != 'true' && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') }}
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -197,6 +196,15 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Fetch prebuilt iOS TDLib
+        env:
+          TDLIB_IOS_ARCHIVE_URL: ${{ vars.TDLIB_IOS_ARCHIVE_URL }}
+          TDLIB_IOS_SHA256: ${{ vars.TDLIB_IOS_SHA256 }}
+        run: |
+          set -euo pipefail
+          chmod +x tool/fetch_tdlib.sh
+          ./tool/fetch_tdlib.sh ios
+
       - name: Build iOS Unsigned Release
         env:
           RELEASE_REPO: ${{ needs.prepare-release.outputs.release_repo || vars.RELEASE_REPO || github.repository }}
@@ -207,6 +215,17 @@ jobs:
             exit 1
           fi
           flutter build ios --release --no-codesign --dart-define="TELEVAULT_RELEASES_REPO=$RELEASE_REPO"
+
+      - name: Verify TDLib FFI Symbols in iOS Binary
+        run: |
+          set -euo pipefail
+          SYMBOLS="$(nm -gU build/ios/iphoneos/Runner.app/Runner | grep -E ' _td_(create_client_id|send|receive|execute)$' || true)"
+          echo "$SYMBOLS"
+          COUNT="$(printf '%s\n' "$SYMBOLS" | grep -c ' _td_' || true)"
+          if [[ "$COUNT" -lt 4 ]]; then
+            echo "Error: Expected 4 exported TDLib FFI symbols in Runner binary, found $COUNT" >&2
+            exit 1
+          fi
 
       - name: Package Unsigned IPA for SideStore
         env:

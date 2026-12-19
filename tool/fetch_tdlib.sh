@@ -11,6 +11,12 @@ ANDROID_ARCHIVE_URL="${TDLIB_ANDROID_ARCHIVE_URL:-$DEFAULT_ANDROID_TDLIB_URL}"
 ANDROID_ARCHIVE_SHA256="${TDLIB_ANDROID_SHA256:-}"
 JNILIBS_DIR="android/app/src/main/jniLibs"
 
+DEFAULT_IOS_TDLIB_URL="https://github.com/up9cloud/ios-libtdjson/releases/download/v1.8.65/libtdjson-static.xcframework.tar.gz"
+IOS_ARCHIVE_URL="${TDLIB_IOS_ARCHIVE_URL:-$DEFAULT_IOS_TDLIB_URL}"
+IOS_ARCHIVE_SHA256="${TDLIB_IOS_SHA256:-}"
+IOS_POD_DIR="ios/LocalPods/TeleVaultTdlib"
+IOS_XCFRAMEWORK_DIR="$IOS_POD_DIR/libtdjson-static.xcframework"
+
 # Global scope so the EXIT trap never hits "unbound variable" under `set -u`.
 TMP_DIR=""
 cleanup_tmp() {
@@ -20,49 +26,48 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 
-fetch_android_tdlib() {
-  if [[ "$FORCE" != "--force" && -f "$JNILIBS_DIR/arm64-v8a/libtdjson.so" && -s "$JNILIBS_DIR/arm64-v8a/libtdjson.so" ]]; then
-    echo "Android TDLib already present at $JNILIBS_DIR/arm64-v8a/libtdjson.so (use --force to re-download)."
-    return 0
-  fi
-
-  case "$ANDROID_ARCHIVE_URL" in
+validate_archive_url() {
+  local url="$1"
+  local var_name="$2"
+  case "$url" in
     https://github.com/*|https://objects.githubusercontent.com/*) ;;
     https://*)
       if [[ "${TDLIB_ALLOW_CUSTOM_URL:-0}" != "1" ]]; then
-        echo "ERROR: Untrusted TDLIB_ANDROID_ARCHIVE_URL host (set TDLIB_ALLOW_CUSTOM_URL=1 to override)." >&2
+        echo "ERROR: Untrusted $var_name host (set TDLIB_ALLOW_CUSTOM_URL=1 to override)." >&2
         exit 1
       fi
       ;;
     *)
-      echo "ERROR: TDLIB_ANDROID_ARCHIVE_URL must use https://" >&2
+      echo "ERROR: $var_name must use https://" >&2
       exit 1
       ;;
   esac
+}
 
-  TMP_DIR="$(mktemp -d)"
-  local archive="$TMP_DIR/jniLibs.tar.gz"
-  local stage="$TMP_DIR/extracted"
-  mkdir -p "$stage"
-
-  echo "Downloading Android TDLib from $ANDROID_ARCHIVE_URL ..."
-  curl -fSL --retry 3 --retry-delay 2 --max-time 300 -o "$archive" "$ANDROID_ARCHIVE_URL"
-
-  if [[ -n "$ANDROID_ARCHIVE_SHA256" ]]; then
+verify_optional_sha256() {
+  local archive="$1"
+  local expected_sha="$2"
+  local var_name="$3"
+  if [[ -n "$expected_sha" ]]; then
     local actual_sha
     if command -v sha256sum >/dev/null 2>&1; then
       actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
     else
       actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
     fi
-    if [[ "$actual_sha" != "$ANDROID_ARCHIVE_SHA256" ]]; then
-      echo "ERROR: SHA-256 mismatch for Android TDLib archive (expected $ANDROID_ARCHIVE_SHA256, got $actual_sha)." >&2
+    if [[ "$actual_sha" != "$expected_sha" ]]; then
+      echo "ERROR: SHA-256 mismatch for archive (expected $expected_sha, got $actual_sha)." >&2
       exit 1
     fi
     echo "Verified SHA-256: $actual_sha"
   else
-    echo "Note: TDLIB_ANDROID_SHA256 not set; skipping checksum verification."
+    echo "Note: $var_name not set; skipping checksum verification."
   fi
+}
+
+extract_tar_gz_safely() {
+  local archive="$1"
+  local stage="$2"
 
   # Reject absolute paths, parent traversal, symlinks, hardlinks, devices, and FIFOs.
   local unsafe_entry
@@ -88,6 +93,25 @@ PY
   else
     tar -xzf "$archive" -C "$stage"
   fi
+}
+
+fetch_android_tdlib() {
+  if [[ "$FORCE" != "--force" && -f "$JNILIBS_DIR/arm64-v8a/libtdjson.so" && -s "$JNILIBS_DIR/arm64-v8a/libtdjson.so" ]]; then
+    echo "Android TDLib already present at $JNILIBS_DIR/arm64-v8a/libtdjson.so (use --force to re-download)."
+    return 0
+  fi
+
+  validate_archive_url "$ANDROID_ARCHIVE_URL" "TDLIB_ANDROID_ARCHIVE_URL"
+
+  TMP_DIR="$(mktemp -d)"
+  local archive="$TMP_DIR/jniLibs.tar.gz"
+  local stage="$TMP_DIR/extracted"
+  mkdir -p "$stage"
+
+  echo "Downloading Android TDLib from $ANDROID_ARCHIVE_URL ..."
+  curl -fSL --retry 3 --retry-delay 2 --max-time 300 -o "$archive" "$ANDROID_ARCHIVE_URL"
+  verify_optional_sha256 "$archive" "$ANDROID_ARCHIVE_SHA256" "TDLIB_ANDROID_SHA256"
+  extract_tar_gz_safely "$archive" "$stage"
 
   local src_root=""
   if [[ -d "$stage/jniLibs" ]]; then
@@ -123,6 +147,47 @@ PY
   echo "OK: Android TDLib native libraries installed."
 }
 
+fetch_ios_tdlib() {
+  if [[ "$FORCE" != "--force" && -f "$IOS_XCFRAMEWORK_DIR/ios-arm64/libtdjson.a" && -s "$IOS_XCFRAMEWORK_DIR/ios-arm64/libtdjson.a" ]]; then
+    echo "iOS TDLib already present at $IOS_XCFRAMEWORK_DIR (use --force to re-download)."
+    return 0
+  fi
+
+  validate_archive_url "$IOS_ARCHIVE_URL" "TDLIB_IOS_ARCHIVE_URL"
+
+  TMP_DIR="$(mktemp -d)"
+  local archive="$TMP_DIR/libtdjson-static.xcframework.tar.gz"
+  local stage="$TMP_DIR/extracted"
+  mkdir -p "$stage"
+
+  echo "Downloading iOS TDLib from $IOS_ARCHIVE_URL ..."
+  curl -fSL --retry 3 --retry-delay 2 --max-time 300 -o "$archive" "$IOS_ARCHIVE_URL"
+  verify_optional_sha256 "$archive" "$IOS_ARCHIVE_SHA256" "TDLIB_IOS_SHA256"
+  extract_tar_gz_safely "$archive" "$stage"
+
+  local src_xcfw=""
+  if [[ -d "$stage/libtdjson-static.xcframework" ]]; then
+    src_xcfw="$stage/libtdjson-static.xcframework"
+  else
+    src_xcfw="$(find "$stage" -type d -name '*.xcframework' -print -quit)"
+  fi
+
+  if [[ -z "$src_xcfw" || ! -f "$src_xcfw/Info.plist" || ! -f "$src_xcfw/ios-arm64/libtdjson.a" || -L "$src_xcfw/ios-arm64/libtdjson.a" || ! -s "$src_xcfw/ios-arm64/libtdjson.a" ]]; then
+    echo "ERROR: Archive did not contain a valid libtdjson-static.xcframework with ios-arm64/libtdjson.a" >&2
+    exit 1
+  fi
+
+  mkdir -p "$IOS_POD_DIR"
+  rm -rf "$IOS_XCFRAMEWORK_DIR"
+  cp -R "$src_xcfw" "$IOS_XCFRAMEWORK_DIR"
+
+  if [[ ! -f "$IOS_XCFRAMEWORK_DIR/ios-arm64/libtdjson.a" || ! -s "$IOS_XCFRAMEWORK_DIR/ios-arm64/libtdjson.a" ]]; then
+    echo "ERROR: Failed to install $IOS_XCFRAMEWORK_DIR" >&2
+    exit 1
+  fi
+  echo "OK: iOS TDLib XCFramework installed at $IOS_XCFRAMEWORK_DIR."
+}
+
 case "$PLATFORM" in
   macos)
     brew list tdlib >/dev/null 2>&1 || brew install tdlib
@@ -132,16 +197,15 @@ case "$PLATFORM" in
   android)
     fetch_android_tdlib
     ;;
+  ios)
+    fetch_ios_tdlib
+    ;;
   windows)
     echo "Windows: build qua vcpkg (xem https://tdlib.github.io/td/build.html)"
     echo "Copy tdjson.dll + deps vào windows/ và khai báo trong CMakeLists để bundle cạnh exe"
     ;;
   linux)
     echo "Linux: cài qua package manager hoặc build; libtdjson.so cần nằm trong LD_LIBRARY_PATH"
-    ;;
-  ios)
-    echo "iOS: build framework theo https://github.com/tdlib/td/tree/master/example/ios"
-    echo "Add vào Xcode Runner target (static link -> DynamicLibrary.process() hoạt động)"
     ;;
   *)
     echo "Usage: $0 <macos|android|ios|windows|linux> [--force]" >&2

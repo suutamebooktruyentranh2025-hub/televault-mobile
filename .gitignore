@@ -45,6 +45,7 @@ app.*.map.json
 /android/app/release
 
 android/app/src/main/jniLibs/
+ios/LocalPods/TeleVaultTdlib/libtdjson-static.xcframework/
 *.dylib
 *.dll
 tdjson*

@@ -32,4 +32,6 @@ Tạo file `docs/releases/vX.Y.Z.md` trước khi gắn tag phát hành để `s
 - `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (Secrets): ký bản Android Release APK qua biến môi trường (nếu cung cấp thiếu một phần, workflow sẽ báo lỗi ngay để tránh phát hành nhầm bản debug).
 - `TDLIB_ANDROID_ARCHIVE_URL` (Variable): ghi đè URL tải `jniLibs.tar.gz` nếu cần đổi phiên bản TDLib Android.
 - `TDLIB_ANDROID_SHA256` (Variable): mã băm SHA-256 tùy chọn để xác thực archive TDLib Android trước khi giải nén.
-- `ENABLE_IOS_RELEASE_BUILD` (Variable): mặc định tắt (`false`) cho tới khi TDLib `.xcframework` được liên kết vào `ios/Runner.xcodeproj`; đặt `true` sau khi hoàn tất liên kết TDLib cho iOS để bật build unsigned IPA.
+- `TDLIB_IOS_ARCHIVE_URL` (Variable): ghi đè URL tải `libtdjson-static.xcframework.tar.gz` cho iOS nếu cần đổi phiên bản TDLib iOS.
+- `TDLIB_IOS_SHA256` (Variable): mã băm SHA-256 tùy chọn để xác thực archive TDLib iOS trước khi giải nén.
+- `DISABLE_IOS_RELEASE_BUILD` (Variable): mặc định build iOS unsigned IPA **được bật**; đặt `true` nếu muốn tạm tắt build iOS trong workflow phát hành.
