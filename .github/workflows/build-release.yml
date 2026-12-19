@@ -60,10 +60,14 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Extract Release Notes
+      - name: Extract Release Notes & Verify Helper Scripts
         env:
           TAG_NAME: ${{ github.ref_name }}
-        run: node scripts/extract-release-notes.js
+        run: |
+          set -euo pipefail
+          bash -n tool/fetch_tdlib.sh
+          ! bash tool/fetch_tdlib.sh __invalid_platform__ 2>/dev/null
+          node scripts/extract-release-notes.js
 
       - name: Upload Release Notes Artifact
         uses: actions/upload-artifact@v4
@@ -82,7 +86,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
