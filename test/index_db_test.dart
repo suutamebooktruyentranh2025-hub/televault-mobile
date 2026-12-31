@@ -388,7 +388,7 @@ void main() {
   test('visibleTabIds defaults, persists order, and normalizes invalid lists', () async {
     expect(
       await db.getVisibleTabIds(),
-      ['vault', 'shared', 'tags', 'trash', 'settings'],
+      ['vault', 'downloads', 'shared', 'settings'],
     );
     await db.setVisibleTabIds(['transfers', 'vault', 'unknown', 'vault']);
     expect(await db.getVisibleTabIds(), ['transfers', 'vault']);
@@ -397,7 +397,7 @@ void main() {
     await db.setVisibleTabIds(['vault']);
     expect(
       await db.getVisibleTabIds(),
-      ['vault', 'shared', 'tags', 'trash', 'settings'],
+      ['vault', 'downloads', 'shared', 'settings'],
     );
   });
 
@@ -445,5 +445,98 @@ void main() {
     expect(await db.getHiddenSharedVaultIds(), isEmpty);
     await db.setHiddenSharedVaultIds({-100200, -100300});
     expect(await db.getHiddenSharedVaultIds(), {-100200, -100300});
+  });
+
+  test('upsertBatch inserts files and dir markers in one transaction and preserves local metadata', () async {
+    await db.upsert(f(1, '/a.txt'));
+    await db.setLocalPath(1, '/cache/a.txt');
+    await db.touchLastUsed(1);
+    await db.setTdFileId(1, 777);
+
+    // Empty batch is a safe no-op
+    await db.upsertBatch(const []);
+
+    await db.upsertBatch([
+      VaultEntry(
+        messageId: 1,
+        path: '/a-renamed.txt',
+        size: 10,
+        sha256: 'ha',
+        mtime: DateTime.utc(2026, 2),
+      ),
+      VaultEntry(
+        messageId: 2,
+        path: '/b.txt',
+        size: 20,
+        sha256: 'hb',
+        mtime: DateTime.utc(2026, 2),
+      ),
+      VaultEntry.dirMarker(messageId: 3, path: '/docs/', tags: ['work', 'pdf']),
+      // Duplicate messageId in the same batch: last wins and preserves metadata
+      VaultEntry(
+        messageId: 2,
+        path: '/b-v2.txt',
+        size: 25,
+        sha256: 'hb2',
+        mtime: DateTime.utc(2026, 3),
+        localPath: '/cache/b.txt',
+      ),
+      VaultEntry(
+        messageId: 2,
+        path: '/b-v3.txt',
+        size: 30,
+        sha256: 'hb3',
+        mtime: DateTime.utc(2026, 4),
+      ),
+    ]);
+
+    final all = {for (final e in await db.getAll()) e.messageId: e};
+    expect(all.keys, {1, 2, 3});
+    expect(all[1]!.path, '/a-renamed.txt');
+    expect(all[1]!.localPath, '/cache/a.txt');
+    expect(all[2]!.path, '/b-v3.txt');
+    expect(all[2]!.size, 30);
+    expect(all[2]!.localPath, '/cache/b.txt');
+    expect(all[3]!.isDir, isTrue);
+    expect(all[3]!.tags.toSet(), {'pdf', 'work'});
+
+    final cached = {for (final c in await db.getCached()) c.messageId: c};
+    expect(cached[1]!.tdFileId, 777);
+    expect(cached[1]!.localPath, '/cache/a.txt');
+    expect(cached[2]!.localPath, '/cache/b.txt');
+
+    final folderTags = await db.folderTagsIndex();
+    expect(folderTags['/docs/'], ['pdf', 'work']);
+  });
+
+  test('sync checkpoint persists and clears in kv', () async {
+    expect(await db.getSyncCheckpoint(), isNull);
+
+    await db.setSyncCheckpoint(const SyncCheckpoint(
+      cursorMessageId: 4200,
+      maxMessageId: 9900,
+      scannedCount: 500,
+    ));
+    final cp = await db.getSyncCheckpoint();
+    expect(cp, isNotNull);
+    expect(cp!.cursorMessageId, 4200);
+    expect(cp.maxMessageId, 9900);
+    expect(cp.scannedCount, 500);
+
+    // cursorMessageId <= 0 is treated as absent
+    await db.setSyncCheckpoint(const SyncCheckpoint(
+      cursorMessageId: 0,
+      maxMessageId: 9900,
+      scannedCount: 500,
+    ));
+    expect(await db.getSyncCheckpoint(), isNull);
+
+    await db.setSyncCheckpoint(const SyncCheckpoint(
+      cursorMessageId: 1234,
+      maxMessageId: 5678,
+      scannedCount: 100,
+    ));
+    await db.clearSyncCheckpoint();
+    expect(await db.getSyncCheckpoint(), isNull);
   });
 }

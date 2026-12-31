@@ -16,25 +16,66 @@ Map<String, String> _readLabels(BuildContext context) {
   }
 }
 
-/// Ensures a `TVENC1` vault passphrase is saved in secure storage.
+/// Ensures a `TVENC1` vault passphrase session is unlocked.
 ///
-/// Returns `true` immediately when already saved; otherwise presents a compact
-/// setup dialog with confirmation field and zero-knowledge warning.
+/// - Already unlocked → returns `true` immediately.
+/// - Configured earlier (verifier exists) → tries biometrics first if enabled,
+///   otherwise presents the 1-field unlock dialog verified against the saved
+///   passphrase verifier (preventing accidental mismatched passphrases).
+/// - Never configured → presents the 2-field setup dialog with confirmation.
 Future<bool> ensureVaultPassphraseConfigured(
   BuildContext context, {
   required TvencKeyService keyService,
   required int primaryChatId,
 }) async {
-  if (await keyService.isUnlocked()) {
+  if (await keyService.isUnlockedForChat(primaryChatId)) {
     return true;
   }
+  final configured = await keyService.hasConfiguredPassphrase();
   if (!context.mounted) return false;
+  if (configured) {
+    return showUnlockVaultSessionDialog(
+      context,
+      keyService: keyService,
+      primaryChatId: primaryChatId,
+    );
+  }
   return showConfigureVaultPassphraseDialog(
     context,
     keyService: keyService,
     primaryChatId: primaryChatId,
     isUpdate: false,
   );
+}
+
+/// Shows a 1-field unlock dialog verified against the configured vault verifier,
+/// trying biometrics first when enabled.
+Future<bool> showUnlockVaultSessionDialog(
+  BuildContext context, {
+  required TvencKeyService keyService,
+  required int primaryChatId,
+}) async {
+  final labels = _readLabels(context);
+  keyService.biometricReason = labels['tvenc_unlock_title']!;
+  keyService.biometricEnrollment = labels['tvenc_bio_enroll']!;
+  keyService.biometricCancel = labels['action_cancel']!;
+  final enabled = await keyService.biometricsEnabled();
+  if (!context.mounted) return false;
+  if (enabled) {
+    final unlocked = await keyService.unlockVaultWithBiometrics(
+      primaryChatId: primaryChatId,
+    );
+    if (unlocked || !context.mounted) return unlocked;
+  }
+  final result = await showDialog<bool>(
+    context: context,
+    barrierDismissible: true,
+    builder: (ctx) => _UnlockVaultSessionDialog(
+      keyService: keyService,
+      primaryChatId: primaryChatId,
+    ),
+  );
+  return result ?? false;
 }
 
 String tvencAutoLockPolicyLabel(
@@ -447,6 +488,114 @@ class _ConfigurePassphraseDialogState
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               : Text(labels['tvenc_action_save_passphrase']!),
+        ),
+      ],
+    );
+  }
+}
+
+class _UnlockVaultSessionDialog extends StatefulWidget {
+  const _UnlockVaultSessionDialog({
+    required this.keyService,
+    required this.primaryChatId,
+  });
+
+  final TvencKeyService keyService;
+  final int primaryChatId;
+
+  @override
+  State<_UnlockVaultSessionDialog> createState() =>
+      _UnlockVaultSessionDialogState();
+}
+
+class _UnlockVaultSessionDialogState extends State<_UnlockVaultSessionDialog> {
+  final _passphraseController = TextEditingController();
+  bool _obscure = true;
+  bool _unlocking = false;
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _passphraseController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_unlocking) return;
+    final labels = _readLabels(context);
+    final pass = _passphraseController.text;
+    if (pass.isEmpty) {
+      setState(() => _errorText = labels['tvenc_error_empty']);
+      return;
+    }
+    setState(() {
+      _unlocking = true;
+      _errorText = null;
+    });
+    try {
+      final ok = await widget.keyService.unlockVaultWithPassphrase(
+        pass,
+        primaryChatId: widget.primaryChatId,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(ok);
+    } on TvencWrongPassphraseException {
+      if (!mounted) return;
+      setState(() {
+        _unlocking = false;
+        _errorText = labels['tvenc_error_wrong_passphrase'];
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _unlocking = false;
+        _errorText = labels['tvenc_error_generic'];
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final labels = _readLabels(context);
+    return _TvencDialogShell(
+      icon: Icons.lock_open_rounded,
+      title: labels['tvenc_unlock_title']!,
+      subtitle: labels['tvenc_vault_unlock_subtitle']!,
+      content: TextField(
+        controller: _passphraseController,
+        obscureText: _obscure,
+        enabled: !_unlocking,
+        autofocus: true,
+        textInputAction: TextInputAction.done,
+        onSubmitted: (_) => _submit(),
+        onChanged: (_) {
+          if (_errorText != null) setState(() => _errorText = null);
+        },
+        decoration: _passphraseInputDecoration(
+          context,
+          label: labels['tvenc_passphrase_label']!,
+          hint: labels['tvenc_passphrase_hint']!,
+          obscure: _obscure,
+          onToggleObscure: () => setState(() => _obscure = !_obscure),
+          labels: labels,
+          errorText: _errorText,
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _unlocking ? null : () => Navigator.of(context).pop(false),
+          child: Text(labels['action_cancel']!),
+        ),
+        const SizedBox(width: 8),
+        FilledButton(
+          onPressed: _unlocking ? null : _submit,
+          child: _unlocking
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Text(labels['tvenc_action_unlock']!),
         ),
       ],
     );

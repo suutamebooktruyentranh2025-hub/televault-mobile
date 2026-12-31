@@ -101,6 +101,13 @@ void main() {
       'grid_page_next',
       'grid_jump_to_page',
       'grid_page_item_label',
+      'tvenc_vault_lock_tooltip',
+      'tvenc_vault_unlock_tooltip',
+      'tvenc_vault_unlocked_snack',
+      'tvenc_vault_unlock_subtitle',
+      'auth_edit_api_credentials',
+      'telegram_api_hash_invalid',
+      'auth_api_invalid_hint',
     ];
     final vi = viStrings();
     final en = enStrings();

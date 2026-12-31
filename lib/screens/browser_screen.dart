@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../models/vault_entry.dart';
@@ -25,6 +26,7 @@ import '../widgets/browse_scope_dropdown.dart';
 import '../widgets/drive_breadcrumb.dart';
 import '../widgets/floating_selection_bar.dart';
 import '../widgets/folder_tag_editor_dialog.dart';
+import '../widgets/mobile_selection_bar.dart';
 import '../widgets/paginated_vault_grid.dart';
 import '../widgets/text_prompt_dialog.dart';
 import '../widgets/vault_browser_views.dart';
@@ -43,6 +45,8 @@ class BrowserScreen extends StatefulWidget {
   final VoidCallback onCreateFolderInCurrent;
   final VoidCallback onUploadFiles;
   final VoidCallback onUploadFolder;
+  final bool? vaultUnlocked;
+  final VoidCallback? onToggleVaultLock;
 
   const BrowserScreen({
     super.key,
@@ -56,6 +60,8 @@ class BrowserScreen extends StatefulWidget {
     required this.onCreateFolderInCurrent,
     required this.onUploadFiles,
     required this.onUploadFolder,
+    this.vaultUnlocked,
+    this.onToggleVaultLock,
   });
 
   @override
@@ -155,8 +161,20 @@ class _BrowserScreenState extends State<BrowserScreen> {
     return selected;
   }
 
-  void _handleFileTap(VaultEntry entry, List<VaultEntry> visibleFiles) {
+  void _handleFileTap(
+    VaultEntry entry,
+    List<VaultEntry> visibleFiles, {
+    required bool compact,
+  }) {
     final ui = context.read<DriveUiProvider>();
+    if (compact) {
+      if (ui.selectedMessageIds.isNotEmpty || isInTrash(entry.path)) {
+        ui.toggleSelected(entry.messageId);
+      } else {
+        widget.onOpenFile(entry);
+      }
+      return;
+    }
     if (vaultRangeSelectModifierPressed() && ui.lastSelectedMessageId != null) {
       ui.selectRange(
         visibleFiles.map((e) => e.messageId).toList(),
@@ -168,6 +186,13 @@ class _BrowserScreenState extends State<BrowserScreen> {
     } else {
       ui.selectOnly(entry.messageId);
     }
+  }
+
+  void _handleFileLongPress(VaultEntry entry, {required bool compact}) {
+    if (compact) {
+      unawaited(HapticFeedback.selectionClick());
+    }
+    context.read<DriveUiProvider>().toggleSelected(entry.messageId);
   }
 
   Future<void> _showFileContextMenu(
@@ -607,6 +632,35 @@ class _BrowserScreenState extends State<BrowserScreen> {
     );
   }
 
+  Widget? _vaultLockButton(BuildContext context, Map<String, String> s) {
+    final unlocked = widget.vaultUnlocked;
+    final onToggle = widget.onToggleVaultLock;
+    if (unlocked == null || onToggle == null) return null;
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    return IconButton(
+      key: const ValueKey<String>('header-vault-lock-btn'),
+      style: IconButton.styleFrom(
+        minimumSize: const Size(36, 36),
+        fixedSize: const Size(36, 36),
+        padding: EdgeInsets.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        backgroundColor: unlocked
+            ? AppUiTokens.softPrimaryFill(cs, theme.brightness)
+            : null,
+        foregroundColor: unlocked ? cs.primary : cs.onSurfaceVariant,
+      ),
+      tooltip: unlocked
+          ? (s['tvenc_vault_lock_tooltip'] ?? 'Lock encrypted vault')
+          : (s['tvenc_vault_unlock_tooltip'] ?? 'Unlock encrypted vault'),
+      icon: Icon(
+        unlocked ? Icons.lock_open_rounded : Icons.lock_outline_rounded,
+        size: 19,
+      ),
+      onPressed: onToggle,
+    );
+  }
+
   Widget _sortToolbar(
     BuildContext context,
     DriveUiProvider ui,
@@ -615,6 +669,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
   ) {
     final inTrash = isTrashOrInTrash(context.read<VaultProvider>().currentFolder);
     final scope = inTrash || ui.resultFolder != null ? null : const BrowseScopeDropdown();
+    final lockButton = inTrash ? null : _vaultLockButton(context, s);
     if (AppBreakpoints.isCompact(context)) {
       return VaultCompactSortBar(
         scopeSelector: scope,
@@ -622,7 +677,9 @@ class _BrowserScreenState extends State<BrowserScreen> {
         sortField: ui.sortField,
         sortDirection: ui.sortDirection,
         onSort: ui.setSort,
+        onSortDirection: ui.setSortDirection,
         labels: s,
+        trailing: lockButton,
       );
     }
     return VaultListHeader(
@@ -631,6 +688,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
       sortDirection: ui.sortDirection,
       onSort: ui.setSort,
       labels: s,
+      trailing: lockButton,
     );
   }
 
@@ -684,7 +742,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
               child: ListView.builder(
                 key: _browseKey(vp, ui),
                 padding: EdgeInsets.only(
-                  bottom: ui.selectedMessageIds.isNotEmpty ? 80 : 16,
+                  bottom: (!compact && ui.selectedMessageIds.isNotEmpty) ? 80 : 16,
                 ),
                 itemCount: stories.length,
                 itemBuilder: (context, i) {
@@ -715,6 +773,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
     }
     final defaultDate = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     final totalCount = listing.folders.length + listing.files.length;
+    int? activeChatId;
+    try {
+      activeChatId = context.read<SessionProvider>().activeVaultChatId;
+    } catch (_) {
+      activeChatId = vp.activeChatId;
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -736,7 +800,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
             child: ListView.builder(
               key: _browseKey(vp, ui),
               padding: EdgeInsets.only(
-                bottom: ui.selectedMessageIds.isNotEmpty ? 80 : 16,
+                bottom: (!compact && ui.selectedMessageIds.isNotEmpty) ? 80 : 16,
               ),
               itemCount: totalCount,
               itemBuilder: (context, i) {
@@ -759,10 +823,14 @@ class _BrowserScreenState extends State<BrowserScreen> {
                 final entry = listing.files[i - listing.folders.length];
                 return VaultFileListRow(
                   entry: entry,
+                  chatId: activeChatId,
                   selected: ui.isSelected(entry.messageId),
-                  onTap: () => _handleFileTap(entry, listing.files),
-                  onDoubleTap: isInTrash(entry.path) ? () {} : () => widget.onOpenFile(entry),
-                  onLongPress: () => ui.toggleSelected(entry.messageId),
+                  selectionMode: ui.selectedMessageIds.isNotEmpty,
+                  onTap: () => _handleFileTap(entry, listing.files, compact: compact),
+                  onDoubleTap: compact
+                      ? null
+                      : (isInTrash(entry.path) ? () {} : () => widget.onOpenFile(entry)),
+                  onLongPress: () => _handleFileLongPress(entry, compact: compact),
                   onSecondaryTapUp: (d) => _showFileContextMenu(context, entry, d, listing.files),
                   onAction: (a) => _onFileAction(context, entry, a),
                 );
@@ -925,7 +993,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
                 hPad,
                 10,
                 hPad,
-                ui.selectedMessageIds.isNotEmpty ? 80 : 16,
+                (!compact && ui.selectedMessageIds.isNotEmpty) ? 80 : 16,
               ),
               gridDelegate: gridDelegate,
               labels: s,
@@ -961,9 +1029,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
                   chatId: activeChatId,
                   coverService: coverService,
                   selected: ui.isSelected(entry.messageId),
-                  onTap: () => _handleFileTap(entry, listing.files),
-                  onDoubleTap: isInTrash(entry.path) ? () {} : () => widget.onOpenFile(entry),
-                  onLongPress: () => ui.toggleSelected(entry.messageId),
+                  selectionMode: ui.selectedMessageIds.isNotEmpty,
+                  onTap: () => _handleFileTap(entry, listing.files, compact: compact),
+                  onDoubleTap: compact
+                      ? null
+                      : (isInTrash(entry.path) ? () {} : () => widget.onOpenFile(entry)),
+                  onLongPress: () => _handleFileLongPress(entry, compact: compact),
                   onSecondaryTapUp: (d) => _showFileContextMenu(context, entry, d, listing.files),
                   onAction: (a) => _onFileAction(context, entry, a),
                 );
@@ -997,9 +1068,108 @@ class _BrowserScreenState extends State<BrowserScreen> {
     }
 
     final compact = AppBreakpoints.isCompact(context);
+    final selected = ui.selectedMessageIds.isNotEmpty
+        ? _selectedEntries(vp, ui)
+        : const <VaultEntry>[];
+    final inMobileSelection = compact && selected.isNotEmpty;
+    final visibleFiles = inMobileSelection ? vp.listing.files : const <VaultEntry>[];
+    final allVisibleSelected = inMobileSelection &&
+        visibleFiles.isNotEmpty &&
+        visibleFiles.every((e) => ui.isSelected(e.messageId));
+    final selectionInTrash =
+        inMobileSelection && selected.every((e) => isInTrash(e.path));
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (inMobileSelection)
+          MobileSelectionBar(
+            count: selected.length,
+            allSelected: allVisibleSelected,
+            inTrash: selectionInTrash,
+            onClear: ui.clearSelection,
+            onToggleSelectAll: () {
+              if (allVisibleSelected) {
+                ui.clearSelection();
+              } else {
+                ui.selectAll(visibleFiles.map((e) => e.messageId));
+              }
+            },
+            onRestore: selectionInTrash
+                ? () async {
+                    try {
+                      await _restoreFiles(context, selected);
+                      if (mounted) {
+                        ui.clearSelection();
+                        await vp.refresh();
+                      }
+                    } catch (e) {
+                      _showError(e);
+                    }
+                  }
+                : null,
+            onDeleteForever: selectionInTrash
+                ? () async {
+                    try {
+                      await _deleteFiles(context, selected);
+                      if (mounted) {
+                        ui.clearSelection();
+                        await vp.refresh();
+                      }
+                    } catch (e) {
+                      _showError(e);
+                    }
+                  }
+                : null,
+            onMove: selectionInTrash
+                ? null
+                : () async {
+                    try {
+                      await _moveFiles(context, selected);
+                      if (mounted) {
+                        ui.clearSelection();
+                        await vp.refresh();
+                      }
+                    } catch (e) {
+                      _showError(e);
+                    }
+                  },
+            onTrash: selectionInTrash
+                ? null
+                : () async {
+                    try {
+                      await _deleteFiles(context, selected);
+                      if (mounted) {
+                        ui.clearSelection();
+                        await vp.refresh();
+                      }
+                    } catch (e) {
+                      _showError(e);
+                    }
+                  },
+            onDownload: selectionInTrash
+                ? null
+                : () async {
+                    try {
+                      for (final e in selected) {
+                        await widget.onSaveFile(e);
+                      }
+                    } catch (e) {
+                      _showError(e);
+                    }
+                  },
+            onPinOffline: (!selectionInTrash && widget.onPinOffline != null)
+                ? () async {
+                    try {
+                      for (final e in selected) {
+                        await widget.onPinOffline!(e);
+                      }
+                    } catch (e) {
+                      _showError(e);
+                    }
+                  }
+                : null,
+          ),
         if (showBreadcrumb)
           _collapsibleChrome(
             enabled: compact,
@@ -1143,12 +1313,13 @@ class _BrowserScreenState extends State<BrowserScreen> {
                     ? _listBody(context, vp, ui)
                     : _gridBody(context, vp, ui),
               ),
-              Positioned(
-                left: 16,
-                right: 16,
-                bottom: 20,
-                child: _floatingSelectionBar(context, ui, vp),
-              ),
+              if (!compact)
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: 20,
+                  child: _floatingSelectionBar(context, ui, vp),
+                ),
             ],
           ),
         ),

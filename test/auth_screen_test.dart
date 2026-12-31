@@ -1,7 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
 import 'package:televault/main.dart';
+import 'package:televault/providers/app_settings_provider.dart';
+import 'package:televault/providers/session_provider.dart';
 import 'package:televault/screens/auth_screen.dart';
+import 'package:televault/screens/telegram_api_setup_screen.dart';
 import 'package:televault/services/telegram/auth_service.dart';
 
 import 'test_helpers.dart';
@@ -172,5 +176,68 @@ void main() {
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump(const Duration(milliseconds: 80));
     expect(calls, 1);
+  });
+
+  testWidgets('AuthScreen shows Edit API button on waitPhone and hides on waitCode', (tester) async {
+    var editCalls = 0;
+    await pumpWithSettings(
+      tester,
+      AuthScreen(
+        state: AuthState.waitPhone,
+        errorText: 'TdException(400, API_ID_INVALID)',
+        onPhone: (_) async {},
+        onCode: (_) async {},
+        onPassword: (_) async {},
+        onEditApiCredentials: () => editCalls++,
+      ),
+    );
+    expect(
+      find.textContaining('API ID hoặc API Hash không hợp lệ'),
+      findsOneWidget,
+    );
+    final btn = find.byKey(const ValueKey<String>('auth-edit-api-btn'));
+    expect(btn, findsOneWidget);
+    await tester.tap(btn);
+    await tester.pump();
+    expect(editCalls, 1);
+
+    await pumpWithSettings(
+      tester,
+      AuthScreen(
+        state: AuthState.waitCode,
+        onPhone: (_) async {},
+        onCode: (_) async {},
+        onPassword: (_) async {},
+        onEditApiCredentials: () => editCalls++,
+      ),
+    );
+    expect(btn, findsNothing);
+  });
+
+  testWidgets('TelegramApiSetupScreen prefills draft credentials and validates 32-hex API Hash', (tester) async {
+    final sp = SessionProvider()
+      ..draftApiId = 123456
+      ..draftApiHash = 'not-a-valid-hash';
+    addTearDown(sp.dispose);
+    final settings = AppSettingsProvider();
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider.value(value: settings),
+          ChangeNotifierProvider<SessionProvider>.value(value: sp),
+        ],
+        child: const MaterialApp(home: TelegramApiSetupScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('123456'), findsOneWidget);
+    expect(find.text('not-a-valid-hash'), findsOneWidget);
+
+    await tester.ensureVisible(find.byType(FilledButton));
+    await tester.tap(find.byType(FilledButton));
+    await tester.pumpAndSettle();
+    expect(find.text(settings.t('telegram_api_hash_invalid')), findsOneWidget);
   });
 }

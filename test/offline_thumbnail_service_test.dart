@@ -808,4 +808,85 @@ void main() {
       expect(svc.isVaultUnlocked, isFalse);
     },
   );
+
+  test(
+    'isMostlyBlackImage detects opaque black frames and regenerates stale black cache once',
+    () async {
+      // 1x1 opaque black PNG
+      final blackPng = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC',
+      );
+      // 1x1 opaque white PNG
+      final whitePng = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC',
+      );
+
+      expect(await OfflineThumbnailService.isMostlyBlackImage(blackPng), isTrue);
+      expect(await OfflineThumbnailService.isMostlyBlackImage(whitePng), isFalse);
+      expect(
+        await OfflineThumbnailService.isMostlyBlackImage(_kSamplePng),
+        isFalse,
+      );
+
+      final plainVideo = File(p.join(tempDir.path, 'stale_black.mp4'));
+      await plainVideo.writeAsBytes(Uint8List.fromList(List<int>.filled(64, 1)));
+      final record = OfflineFileRecord(
+        chatId: -100,
+        messageId: 505,
+        vaultTitle: 'My Vault',
+        vaultPath: '/stale_black.mp4',
+        displayName: 'stale_black.mp4',
+        offlinePath: plainVideo.path,
+        size: 64,
+        sha256: 'sha505',
+        kind: ViewerKind.video,
+        isEncrypted: false,
+        downloadedAt: DateTime.utc(2026, 6, 1),
+      );
+      final cachedJpg = File(p.join(thumbDir.path, '-100_505.jpg'));
+      await cachedJpg.parent.create(recursive: true);
+      await cachedJpg.writeAsBytes(blackPng);
+
+      final ks = TvencKeyService(
+        storage: storage,
+        accountKeyScope: 'black_retry_test',
+      );
+      var captureCalls = 0;
+      final svc = OfflineThumbnailService(
+        thumbRootDir: thumbDir.path,
+        keyService: ks,
+        frameCapturer: (_) async {
+          captureCalls++;
+          return whitePng;
+        },
+      );
+      addTearDown(svc.dispose);
+      addTearDown(ks.dispose);
+
+      final refreshed = await svc.requestThumbnail(record);
+      expect(captureCalls, 1);
+      expect(refreshed, equals(whitePng));
+      expect(await cachedJpg.readAsBytes(), equals(whitePng));
+
+      // If a capturer genuinely returns black, a fresh session only retries once.
+      await cachedJpg.writeAsBytes(blackPng);
+      var blackCalls = 0;
+      final svc2 = OfflineThumbnailService(
+        thumbRootDir: thumbDir.path,
+        keyService: ks,
+        frameCapturer: (_) async {
+          blackCalls++;
+          return blackPng;
+        },
+      );
+      addTearDown(svc2.dispose);
+
+      final first = await svc2.requestThumbnail(record);
+      expect(first, equals(blackPng));
+      expect(blackCalls, 1);
+      final second = await svc2.requestThumbnail(record);
+      expect(second, equals(blackPng));
+      expect(blackCalls, 1);
+    },
+  );
 }

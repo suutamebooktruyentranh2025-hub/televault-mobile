@@ -347,4 +347,140 @@ void main() {
     // Must stay unlocked because resume already happened after background call.
     expect(await svc.isUnlocked(), isTrue);
   });
+
+  group('unified vault passphrase verifier & unlock', () {
+    test('hasConfiguredPassphrase persists across lockSession and lockDevice', () async {
+      final svc = makeService(defaultPolicy: TvencAutoLockPolicy.after5Min);
+      expect(await svc.hasConfiguredPassphrase(), isFalse);
+
+      await svc.savePassphrase(passphrase, primaryChatId: chatA);
+      expect(await svc.hasConfiguredPassphrase(), isTrue);
+      expect(await svc.isUnlocked(), isTrue);
+
+      svc.lockSession();
+      expect(await svc.isUnlocked(), isFalse);
+      expect(await svc.hasConfiguredPassphrase(), isTrue);
+
+      await svc.lockDevice();
+      expect(await svc.isUnlocked(), isFalse);
+      expect(await svc.hasConfiguredPassphrase(), isTrue);
+    });
+
+    test('unlockVaultWithPassphrase verifies against saved verifier', () async {
+      final svc = makeService(defaultPolicy: TvencAutoLockPolicy.after5Min);
+      await svc.savePassphrase(passphrase, primaryChatId: chatA);
+      final expectedMaster = await svc.tryResolveMasterSecretForChat(chatA);
+      expect(expectedMaster, isNotNull);
+
+      await svc.lockDevice();
+      expect(await svc.isUnlocked(), isFalse);
+
+      await expectLater(
+        svc.unlockVaultWithPassphrase('wrong-pass', primaryChatId: chatA),
+        throwsA(isA<TvencWrongPassphraseException>()),
+      );
+      expect(await svc.isUnlocked(), isFalse);
+
+      final ok = await svc.unlockVaultWithPassphrase(
+        passphrase,
+        primaryChatId: chatA,
+      );
+      expect(ok, isTrue);
+      expect(await svc.isUnlocked(), isTrue);
+      final unlockedMaster = await svc.tryResolveMasterSecretForChat(chatA);
+      expect(unlockedMaster, orderedEquals(expectedMaster!));
+    });
+
+    test('unlockVaultWithBiometrics restores enrolled master secret after lockDevice', () async {
+      const channel = MethodChannel('com.televault.televault/tvenc');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final protected = <String, Uint8List>{};
+      var cancel = false;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        final id = (call.arguments as Map?)?['id'] as String? ?? '';
+        switch (call.method) {
+          case 'available':
+            return true;
+          case 'store':
+            protected[id] = Uint8List.fromList(call.arguments['key'] as Uint8List);
+            return true;
+          case 'read':
+            return cancel ? null : protected[id];
+          case 'remove':
+            protected.remove(id);
+            return true;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final svc = makeService(defaultPolicy: TvencAutoLockPolicy.after5Min);
+      await svc.setBiometricsEnabled(true);
+      await svc.savePassphrase(passphrase, primaryChatId: chatA);
+      final expectedMaster = await svc.tryResolveMasterSecretForChat(chatA);
+      await svc.lockDevice();
+
+      cancel = true;
+      expect(await svc.unlockVaultWithBiometrics(primaryChatId: chatA), isFalse);
+      expect(await svc.isUnlocked(), isFalse);
+
+      cancel = false;
+      expect(await svc.unlockVaultWithBiometrics(primaryChatId: chatA), isTrue);
+      expect(await svc.isUnlocked(), isTrue);
+      final restored = await svc.tryResolveMasterSecretForChat(chatA);
+      expect(restored, orderedEquals(expectedMaster!));
+    });
+
+    test('runWithoutAutoLock prevents immediate and timed auto-lock during system pickers and restores afterward', () async {
+      final svc = makeService(defaultPolicy: TvencAutoLockPolicy.immediate);
+      await svc.savePassphrase(passphrase, primaryChatId: chatA);
+      expect(await svc.isUnlocked(), isTrue);
+
+      await svc.runWithoutAutoLock(() async {
+        await svc.onAppBackgrounded();
+        await svc.onAppResumed();
+        expect(await svc.isUnlocked(), isTrue);
+      });
+
+      // Normal auto-lock resumes after runWithoutAutoLock finishes (even on error).
+      await expectLater(
+        svc.runWithoutAutoLock(() async => throw StateError('picker failed')),
+        throwsA(isA<StateError>()),
+      );
+      await svc.onAppBackgrounded();
+      expect(await svc.isUnlocked(), isFalse);
+    });
+
+    test('isUnlockedForChat distinguishes cached biometric master across chats', () async {
+      const channel = MethodChannel('com.televault.televault/tvenc');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final protected = <String, Uint8List>{};
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        final id = (call.arguments as Map?)?['id'] as String? ?? '';
+        switch (call.method) {
+          case 'available':
+            return true;
+          case 'store':
+            protected[id] = Uint8List.fromList(call.arguments['key'] as Uint8List);
+            return true;
+          case 'read':
+            return protected[id];
+          case 'remove':
+            protected.remove(id);
+            return true;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final svc = makeService(defaultPolicy: TvencAutoLockPolicy.immediate);
+      await svc.setBiometricsEnabled(true);
+      await svc.savePassphrase(passphrase, primaryChatId: chatA);
+      await svc.lockDevice();
+
+      expect(await svc.unlockVaultWithBiometrics(primaryChatId: chatA), isTrue);
+      expect(await svc.isUnlockedForChat(chatA), isTrue);
+      expect(await svc.isUnlockedForChat(chatB), isFalse);
+    });
+  });
 }

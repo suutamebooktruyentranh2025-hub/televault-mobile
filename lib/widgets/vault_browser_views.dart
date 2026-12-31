@@ -16,6 +16,7 @@ import 'app_ui_components.dart';
 import 'drive_file_icon.dart';
 import 'entry_tile.dart';
 import 'vault_cover_thumbnail.dart';
+import 'vault_encrypted_video_thumbnail.dart';
 import 'vault_menu_items.dart';
 
 String formatMtime(DateTime dt) => DateFormat.yMMMd().format(dt.toLocal());
@@ -335,12 +336,14 @@ class VaultFileListRow extends StatelessWidget {
   final String? searchPath;
   final VaultEntry entry;
   final bool selected;
+  final bool selectionMode;
   final VoidCallback onTap;
-  final VoidCallback onDoubleTap;
+  final VoidCallback? onDoubleTap;
   final VoidCallback? onLongPress;
   final void Function(TapUpDetails details) onSecondaryTapUp;
   final void Function(String action) onAction;
   final List<PopupMenuEntry<String>> Function(BuildContext context)? menuBuilder;
+  final int? chatId;
 
   const VaultFileListRow({
     super.key,
@@ -348,12 +351,14 @@ class VaultFileListRow extends StatelessWidget {
     this.searchPath,
     required this.entry,
     required this.selected,
+    this.selectionMode = false,
     required this.onTap,
-    required this.onDoubleTap,
+    this.onDoubleTap,
     this.onLongPress,
     required this.onSecondaryTapUp,
     required this.onAction,
     this.menuBuilder,
+    this.chatId,
   });
 
   @override
@@ -362,31 +367,45 @@ class VaultFileListRow extends StatelessWidget {
     final cs = theme.colorScheme;
     final compact = AppBreakpoints.isCompact(context);
     final hPad = AppBreakpoints.horizontalInset(context);
-    final bg = selected ? cs.primaryContainer.withValues(alpha: 0.65) : null;
     final mtimeText = formatMtime(entry.mtime);
     final sizeText = formatSize(entry.size);
+    final compactPill = compact && selected;
+    final bg = compactPill
+        ? cs.primaryContainer.withValues(alpha: 0.55)
+        : (selected ? cs.primaryContainer.withValues(alpha: 0.65) : null);
 
     return GestureDetector(
       onSecondaryTapUp: onSecondaryTapUp,
       child: Container(
-        decoration: BoxDecoration(
-          color: bg,
-          border: Border(
-            bottom: BorderSide(
-              color: cs.outlineVariant.withValues(alpha: AppUiTokens.hairlineAlpha),
-              width: 0.5,
-            ),
-          ),
-        ),
+        margin: compactPill
+            ? const EdgeInsets.symmetric(horizontal: 10, vertical: 2)
+            : null,
+        decoration: compactPill
+            ? BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(14),
+              )
+            : BoxDecoration(
+                color: bg,
+                border: Border(
+                  bottom: BorderSide(
+                    color: cs.outlineVariant.withValues(
+                      alpha: AppUiTokens.hairlineAlpha,
+                    ),
+                    width: 0.5,
+                  ),
+                ),
+              ),
         child: Material(
           color: Colors.transparent,
           child: InkWell(
+            borderRadius: compactPill ? BorderRadius.circular(14) : null,
             onTap: onTap,
             onDoubleTap: onDoubleTap,
             onLongPress: onLongPress,
             child: Padding(
               padding: EdgeInsets.symmetric(
-                horizontal: hPad,
+                horizontal: compactPill ? (hPad - 10).clamp(6.0, 24.0) : hPad,
                 vertical: searchTitle != null ? 15 : (compact ? 10 : 8),
               ),
               child: compact || searchTitle != null
@@ -400,6 +419,18 @@ class VaultFileListRow extends StatelessWidget {
   }
 
   Widget _buildIconBadge(ColorScheme cs) {
+    final fallback = Center(
+      child: DriveFileIcon(
+        name: entry.displayName,
+        isDownloaded: entry.localPath != null,
+        size: 22,
+      ),
+    );
+    final showEncryptedVideoThumb = entry.isEncrypted &&
+        entry.localPath != null &&
+        entry.localPath!.isNotEmpty &&
+        chatId != null &&
+        chatId != 0;
     return SizedBox.square(
       dimension: 38,
       child: DecoratedBox(
@@ -409,13 +440,17 @@ class VaultFileListRow extends StatelessWidget {
               : cs.surfaceContainerHighest.withValues(alpha: 0.65),
           borderRadius: BorderRadius.circular(10),
         ),
-        child: Center(
-          child: DriveFileIcon(
-            name: entry.displayName,
-            isDownloaded: entry.localPath != null,
-            size: 22,
-          ),
-        ),
+        child: showEncryptedVideoThumb
+            ? ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: VaultEncryptedVideoThumbnail(
+                  chatId: chatId!,
+                  messageId: entry.messageId,
+                  localPath: entry.localPath!,
+                  placeholder: fallback,
+                ),
+              )
+            : fallback,
       ),
     );
   }
@@ -482,7 +517,19 @@ class VaultFileListRow extends StatelessWidget {
             ],
           ),
         ),
-        _menuButton(),
+        if (selectionMode && AppBreakpoints.isCompact(context))
+          Padding(
+            padding: const EdgeInsets.only(left: 8),
+            child: Icon(
+              selected
+                  ? Icons.check_circle_rounded
+                  : Icons.radio_button_unchecked_rounded,
+              size: 22,
+              color: selected ? cs.primary : cs.onSurfaceVariant,
+            ),
+          )
+        else
+          _menuButton(),
       ],
     );
   }
@@ -547,7 +594,19 @@ class VaultFileListRow extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
           ),
         ),
-        _menuButton(),
+        if (selectionMode && AppBreakpoints.isCompact(context))
+          Padding(
+            padding: const EdgeInsets.only(left: 8),
+            child: Icon(
+              selected
+                  ? Icons.check_circle_rounded
+                  : Icons.radio_button_unchecked_rounded,
+              size: 22,
+              color: selected ? cs.primary : cs.onSurfaceVariant,
+            ),
+          )
+        else
+          _menuButton(),
       ],
     );
   }
@@ -796,8 +855,9 @@ class VaultFileGridTile extends StatelessWidget {
   final String? searchPath;
   final VaultEntry entry;
   final bool selected;
+  final bool selectionMode;
   final VoidCallback onTap;
-  final VoidCallback onDoubleTap;
+  final VoidCallback? onDoubleTap;
   final VoidCallback? onLongPress;
   final void Function(TapUpDetails details) onSecondaryTapUp;
   final void Function(String action) onAction;
@@ -811,8 +871,9 @@ class VaultFileGridTile extends StatelessWidget {
     this.searchPath,
     required this.entry,
     required this.selected,
+    this.selectionMode = false,
     required this.onTap,
-    required this.onDoubleTap,
+    this.onDoubleTap,
     this.onLongPress,
     required this.onSecondaryTapUp,
     required this.onAction,
@@ -826,13 +887,20 @@ class VaultFileGridTile extends StatelessWidget {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
+    final compactSelection =
+        selectionMode && AppBreakpoints.isCompact(context);
     final bg = selected
         ? cs.primaryContainer.withValues(alpha: 0.45)
         : (isDark ? cs.surfaceContainer : cs.surfaceContainerLow);
+    final showEncryptedVideoThumb = entry.isEncrypted &&
+        entry.localPath != null &&
+        entry.localPath!.isNotEmpty &&
+        chatId != null &&
+        chatId != 0;
     final showImagePreview = isCoverImageFile(entry.displayName) &&
         (entry.localPath != null || (chatId != null && coverService != null));
 
-    if (showImagePreview) {
+    if (showImagePreview || showEncryptedVideoThumb) {
       final placeholder = ColoredBox(
         color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
         child: Center(
@@ -868,51 +936,80 @@ class VaultFileGridTile extends StatelessWidget {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      VaultCoverThumbnail(
-                        chatId: chatId ?? 0,
-                        messageId: entry.messageId,
-                        initialLocalPath: entry.localPath,
-                        coverService: coverService,
-                        placeholder: placeholder,
-                      ),
+                      showEncryptedVideoThumb
+                          ? VaultEncryptedVideoThumbnail(
+                              chatId: chatId!,
+                              messageId: entry.messageId,
+                              localPath: entry.localPath!,
+                              placeholder: placeholder,
+                            )
+                          : VaultCoverThumbnail(
+                              chatId: chatId ?? 0,
+                              messageId: entry.messageId,
+                              initialLocalPath: entry.localPath,
+                              coverService: coverService,
+                              placeholder: placeholder,
+                            ),
                       Positioned(
                         top: 4,
                         right: 4,
-                        child: SizedBox.square(
-                          dimension: 28,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.48),
-                              shape: BoxShape.circle,
-                            ),
-                            child: PopupMenuButton<String>(
-                              padding: EdgeInsets.zero,
-                              icon: const Icon(
-                                Icons.more_vert_rounded,
-                                size: 16,
-                                color: Colors.white,
-                              ),
-                              constraints: const BoxConstraints(
-                                minWidth: 28,
-                                minHeight: 28,
-                              ),
-                              style: IconButton.styleFrom(
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              ),
-                              onSelected: onAction,
-                              itemBuilder: (ctx) =>
-                                  menuBuilder?.call(ctx) ??
-                                  fileMenuItems(
-                                    inTrash: isInTrash(entry.path),
-                                    labels: ctx.read<AppSettingsProvider>().labels,
-                                    isPinnedOffline: _isEntryPinnedOffline(
-                                      ctx,
-                                      entry.messageId,
-                                    ),
+                        child: compactSelection
+                            ? SizedBox.square(
+                                dimension: 26,
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: selected
+                                        ? cs.surface
+                                        : Colors.black.withValues(alpha: 0.45),
+                                    shape: BoxShape.circle,
                                   ),
-                            ),
-                          ),
-                        ),
+                                  child: Icon(
+                                    selected
+                                        ? Icons.check_circle_rounded
+                                        : Icons.radio_button_unchecked_rounded,
+                                    size: 20,
+                                    color: selected ? cs.primary : Colors.white,
+                                  ),
+                                ),
+                              )
+                            : SizedBox.square(
+                                dimension: 28,
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.48),
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: PopupMenuButton<String>(
+                                    padding: EdgeInsets.zero,
+                                    icon: const Icon(
+                                      Icons.more_vert_rounded,
+                                      size: 16,
+                                      color: Colors.white,
+                                    ),
+                                    constraints: const BoxConstraints(
+                                      minWidth: 28,
+                                      minHeight: 28,
+                                    ),
+                                    style: IconButton.styleFrom(
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    onSelected: onAction,
+                                    itemBuilder: (ctx) =>
+                                        menuBuilder?.call(ctx) ??
+                                        fileMenuItems(
+                                          inTrash: isInTrash(entry.path),
+                                          labels: ctx
+                                              .read<AppSettingsProvider>()
+                                              .labels,
+                                          isPinnedOffline: _isEntryPinnedOffline(
+                                            ctx,
+                                            entry.messageId,
+                                          ),
+                                        ),
+                                  ),
+                                ),
+                              ),
                       ),
                     ],
                   ),
@@ -1039,21 +1136,29 @@ class VaultFileGridTile extends StatelessWidget {
                 ),
               ),
               Positioned(
-                top: 2,
-                right: 2,
-                child: PopupMenuButton<String>(
-                  onSelected: onAction,
-                  itemBuilder: (ctx) =>
-                      menuBuilder?.call(ctx) ??
-                      fileMenuItems(
-                        inTrash: isInTrash(entry.path),
-                        labels: ctx.read<AppSettingsProvider>().labels,
-                        isPinnedOffline: _isEntryPinnedOffline(
-                          ctx,
-                          entry.messageId,
-                        ),
+                top: compactSelection ? 10 : 2,
+                right: compactSelection ? 10 : 2,
+                child: compactSelection
+                    ? Icon(
+                        selected
+                            ? Icons.check_circle_rounded
+                            : Icons.radio_button_unchecked_rounded,
+                        size: 22,
+                        color: selected ? cs.primary : cs.onSurfaceVariant,
+                      )
+                    : PopupMenuButton<String>(
+                        onSelected: onAction,
+                        itemBuilder: (ctx) =>
+                            menuBuilder?.call(ctx) ??
+                            fileMenuItems(
+                              inTrash: isInTrash(entry.path),
+                              labels: ctx.read<AppSettingsProvider>().labels,
+                              isPinnedOffline: _isEntryPinnedOffline(
+                                ctx,
+                                entry.messageId,
+                              ),
+                            ),
                       ),
-                ),
               ),
             ],
           ),
@@ -1069,6 +1174,7 @@ class VaultListHeader extends StatelessWidget {
   final void Function(VaultSortField field) onSort;
   final Map<String, String> labels;
   final Widget? scopeSelector;
+  final Widget? trailing;
 
   const VaultListHeader({
     super.key,
@@ -1077,6 +1183,7 @@ class VaultListHeader extends StatelessWidget {
     required this.onSort,
     required this.labels,
     this.scopeSelector,
+    this.trailing,
   });
 
   Widget _headerCell(
@@ -1168,7 +1275,15 @@ class VaultListHeader extends StatelessWidget {
             align: TextAlign.end,
             flex: 3,
           ),
-          const SizedBox(width: 40),
+          SizedBox(
+            width: 40,
+            child: trailing == null
+                ? null
+                : Align(
+                    alignment: Alignment.centerRight,
+                    child: trailing,
+                  ),
+          ),
         ],
       ),
     );
@@ -1181,8 +1296,10 @@ class VaultCompactSortBar extends StatelessWidget {
   final VaultSortField sortField;
   final SortDirection sortDirection;
   final void Function(VaultSortField field) onSort;
+  final void Function(SortDirection direction)? onSortDirection;
   final Map<String, String> labels;
   final Widget? scopeSelector;
+  final Widget? trailing;
 
   const VaultCompactSortBar({
     super.key,
@@ -1190,8 +1307,10 @@ class VaultCompactSortBar extends StatelessWidget {
     required this.sortField,
     required this.sortDirection,
     required this.onSort,
+    this.onSortDirection,
     required this.labels,
     this.scopeSelector,
+    this.trailing,
   });
 
   String _labelFor(VaultSortField field) => switch (field) {
@@ -1207,24 +1326,158 @@ class VaultCompactSortBar extends StatelessWidget {
       };
 
   Future<void> _openSortSheet(BuildContext context) async {
-    final dirHint = sortDirection == SortDirection.ascending
-        ? (labels['sort_direction_asc'] ?? 'Ascending')
-        : (labels['sort_direction_desc'] ?? 'Descending');
-    final picked = await showAppOptionsSheet<VaultSortField>(
-      context,
-      title: labels['sort_sheet_title'] ?? 'Sort by',
-      options: [
-        for (final f in VaultSortField.values)
-          AppSheetOption<VaultSortField>(
-            value: f,
-            icon: _iconFor(f),
-            label: _labelFor(f),
-            subtitle: sortField == f ? dirHint : null,
-            selected: sortField == f,
+    final ascLabel = labels['sort_direction_asc'] ?? 'Ascending';
+    final descLabel = labels['sort_direction_desc'] ?? 'Descending';
+    final result = await showModalBottomSheet<Object>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (ctx) {
+        final theme = Theme.of(ctx);
+        final cs = theme.colorScheme;
+        final isAsc = sortDirection == SortDirection.ascending;
+
+        Widget dirButton({
+          required Key key,
+          required SortDirection dir,
+          required IconData icon,
+          required String label,
+          required bool active,
+        }) {
+          return Expanded(
+            child: InkWell(
+              key: key,
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => Navigator.of(ctx).pop(dir),
+              child: Container(
+                padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+                decoration: BoxDecoration(
+                  color: active
+                      ? AppUiTokens.softPrimaryFill(cs, theme.brightness)
+                      : cs.surfaceContainerHighest.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: active
+                        ? AppUiTokens.softPrimaryBorder(cs, theme.brightness)
+                        : cs.outlineVariant.withValues(alpha: 0.5),
+                  ),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      icon,
+                      size: 16,
+                      color: active ? cs.primary : cs.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                          color: active ? cs.primary : cs.onSurface,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  labels['sort_sheet_title'] ?? 'Sort by',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Divider(
+                height: 1,
+                color: cs.outlineVariant.withValues(alpha: AppUiTokens.hairlineAlpha),
+              ),
+              const SizedBox(height: 6),
+              for (final f in VaultSortField.values)
+                Builder(builder: (_) {
+                  final selected = sortField == f;
+                  return ListTile(
+                    dense: true,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    tileColor: selected
+                        ? AppUiTokens.softPrimaryFill(cs, theme.brightness)
+                        : null,
+                    leading: Icon(
+                      _iconFor(f),
+                      size: 20,
+                      color: selected ? cs.primary : cs.onSurfaceVariant,
+                    ),
+                    title: Text(
+                      _labelFor(f),
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                        color: selected ? cs.primary : cs.onSurface,
+                      ),
+                    ),
+                    trailing: selected
+                        ? Icon(Icons.check_rounded, size: 18, color: cs.primary)
+                        : null,
+                    onTap: () => Navigator.of(ctx).pop(f),
+                  );
+                }),
+              const SizedBox(height: 8),
+              Divider(
+                height: 1,
+                color: cs.outlineVariant.withValues(alpha: AppUiTokens.hairlineAlpha),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  dirButton(
+                    key: const ValueKey('sort-dir-asc'),
+                    dir: SortDirection.ascending,
+                    icon: Icons.arrow_upward_rounded,
+                    label: ascLabel,
+                    active: isAsc,
+                  ),
+                  const SizedBox(width: 10),
+                  dirButton(
+                    key: const ValueKey('sort-dir-desc'),
+                    dir: SortDirection.descending,
+                    icon: Icons.arrow_downward_rounded,
+                    label: descLabel,
+                    active: !isAsc,
+                  ),
+                ],
+              ),
+            ],
           ),
-      ],
+        );
+      },
     );
-    if (picked != null && context.mounted) onSort(picked);
+    if (result == null || !context.mounted) return;
+    if (result is VaultSortField) {
+      onSort(result);
+    } else if (result is SortDirection) {
+      if (onSortDirection != null) {
+        onSortDirection!(result);
+      } else if (result != sortDirection) {
+        onSort(sortField);
+      }
+    }
   }
 
   @override
@@ -1260,7 +1513,8 @@ class VaultCompactSortBar extends StatelessWidget {
             child: LayoutBuilder(
               builder: (context, box) {
                 final scale = MediaQuery.textScalerOf(context).scale(12) / 12;
-                final compactSort = scopeSelector != null && box.maxWidth < 230 * scale;
+                final compactSort = scopeSelector != null &&
+                    box.maxWidth < (trailing != null ? 268 : 230) * scale;
                 return Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
@@ -1298,6 +1552,10 @@ class VaultCompactSortBar extends StatelessWidget {
                         active: true,
                         onTap: () => _openSortSheet(context),
                       ),
+                    if (trailing != null) ...[
+                      const SizedBox(width: 6),
+                      trailing!,
+                    ],
                   ],
                 );
               },

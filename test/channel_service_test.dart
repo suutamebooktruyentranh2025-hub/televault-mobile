@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'helpers/test_db.dart';
@@ -5,6 +7,7 @@ import 'package:televault/models/caption_codec.dart';
 import 'package:televault/models/vault_entry.dart';
 import 'package:televault/services/index_db.dart';
 import 'package:televault/services/telegram/channel_service.dart';
+import 'package:televault/services/telegram/td_client.dart';
 
 import 'helpers/scripted_td.dart';
 
@@ -388,6 +391,209 @@ void main() {
       expect(results[2].chatId, 400);
       expect(results[2].isOwner, isFalse);
       expect(results[2].canWrite, isFalse);
+    });
+  });
+
+  group('resumable checkpointed sync & retry', () {
+    test('full scan saves checkpoint per page and clears on completion', () async {
+      final seenCheckpoints = <SyncCheckpoint?>[];
+      td.onSend = (req) async {
+        if (req['@type'] != 'getChatHistory') return {'@type': 'ok'};
+        final from = req['from_message_id'] as int;
+        if (from == 0) {
+          return {
+            'messages': [
+              docMessage(100, '{"v":1,"path":"/p1.txt","size":1,"sha256":"h","mtime":"2026-01-01T00:00:00Z"}'),
+            ],
+          };
+        }
+        if (from == 100) {
+          seenCheckpoints.add(await db.getSyncCheckpoint());
+          return {
+            'messages': [
+              docMessage(50, '{"v":1,"path":"/p2.txt","size":1,"sha256":"h","mtime":"2026-01-01T00:00:00Z"}'),
+            ],
+          };
+        }
+        seenCheckpoints.add(await db.getSyncCheckpoint());
+        return {'messages': []};
+      };
+
+      final scanned = await svc.scanHistory(-100);
+      expect(scanned, 2);
+      expect(seenCheckpoints.length, 2);
+      expect(seenCheckpoints[0]!.cursorMessageId, 100);
+      expect(seenCheckpoints[0]!.maxMessageId, 100);
+      expect(seenCheckpoints[0]!.scannedCount, 1);
+      expect(seenCheckpoints[1]!.cursorMessageId, 50);
+      expect(seenCheckpoints[1]!.maxMessageId, 100);
+      expect(seenCheckpoints[1]!.scannedCount, 2);
+      expect(await db.getSyncCheckpoint(), isNull);
+      expect(await db.getLastMessageId(), 100);
+    });
+
+    test('preserves checkpoint on timeout failure and resumes cleanly with catch-up', () async {
+      var failPage2 = true;
+      final retrySvc = ChannelService(
+        td,
+        db,
+        maxPageAttempts: 2,
+        delay: (_) async {},
+      );
+      td.onSend = (req) async {
+        if (req['@type'] != 'getChatHistory') return {'@type': 'ok'};
+        final from = req['from_message_id'] as int;
+        if (from == 0) {
+          if (failPage2) {
+            return {
+              'messages': [
+                docMessage(100, '{"v":1,"path":"/p1.txt","size":1,"sha256":"h","mtime":"2026-01-01T00:00:00Z"}'),
+              ],
+            };
+          }
+          // Catch-up pass after resume discovers newer msg 120 and stops at 100
+          return {
+            'messages': [
+              docMessage(120, '{"v":1,"path":"/new.txt","size":1,"sha256":"h","mtime":"2026-01-01T00:00:00Z"}'),
+              docMessage(100, '{"v":1,"path":"/p1.txt","size":1,"sha256":"h","mtime":"2026-01-01T00:00:00Z"}'),
+            ],
+          };
+        }
+        if (from == 100) {
+          if (failPage2) throw TimeoutException('TDLib request timeout: getChatHistory');
+          return {
+            'messages': [
+              docMessage(50, '{"v":1,"path":"/p2.txt","size":1,"sha256":"h","mtime":"2026-01-01T00:00:00Z"}'),
+            ],
+          };
+        }
+        return {'messages': []};
+      };
+
+      await expectLater(retrySvc.scanHistory(-100), throwsA(isA<TimeoutException>()));
+      expect(await db.getLastMessageId(), 0);
+      final cp = await db.getSyncCheckpoint();
+      expect(cp, isNotNull);
+      expect(cp!.cursorMessageId, 100);
+      expect(cp.maxMessageId, 100);
+      expect(cp.scannedCount, 1);
+
+      // Resume: should preserve /p1.txt (no destructive reconcile), catch up 120, scan 50
+      failPage2 = false;
+      final progress = <int>[];
+      final total = await retrySvc.scanHistory(-100, onProgress: progress.add);
+      expect(total, 3);
+      expect(progress.last, 3);
+      expect((await db.getAll()).map((e) => e.path).toSet(), {'/p1.txt', '/p2.txt', '/new.txt'});
+      expect(await db.getLastMessageId(), 120);
+      expect(await db.getSyncCheckpoint(), isNull);
+    });
+
+    test('forceFull clears existing checkpoint and starts from 0 with reconcile', () async {
+      await db.upsert(f(999, '/stale.txt'));
+      await db.setSyncCheckpoint(const SyncCheckpoint(
+        cursorMessageId: 50,
+        maxMessageId: 100,
+        scannedCount: 5,
+      ));
+      td.onSend = (req) async {
+        if (req['@type'] != 'getChatHistory') return {'@type': 'ok'};
+        final from = req['from_message_id'] as int;
+        if (from == 0) {
+          return {
+            'messages': [
+              docMessage(10, '{"v":1,"path":"/fresh.txt","size":1,"sha256":"h","mtime":"2026-01-01T00:00:00Z"}'),
+            ],
+          };
+        }
+        return {'messages': []};
+      };
+
+      final scanned = await svc.scanHistory(-100, forceFull: true);
+      expect(scanned, 1);
+      final fromIds = td.sent
+          .where((r) => r['@type'] == 'getChatHistory')
+          .map((r) => r['from_message_id'])
+          .toList();
+      expect(fromIds.first, 0);
+      expect((await db.getAll()).map((e) => e.path).toSet(), {'/fresh.txt'});
+      expect(await db.getSyncCheckpoint(), isNull);
+      expect(await db.getLastMessageId(), 10);
+    });
+
+    test('retries transient TimeoutException, 429, and 500 with backoff', () async {
+      final delays = <Duration>[];
+      final retrySvc = ChannelService(
+        td,
+        db,
+        maxPageAttempts: 4,
+        delay: (d) async => delays.add(d),
+      );
+      var call = 0;
+      td.onSend = (req) async {
+        if (req['@type'] != 'getChatHistory') return {'@type': 'ok'};
+        call++;
+        if (call == 1) throw TimeoutException('timeout');
+        if (call == 2) throw TdException(429, 'Too Many Requests: retry after 2');
+        if (call == 3) throw TdException(500, 'Internal Server Error');
+        if (call == 4) {
+          return {
+            'messages': [
+              docMessage(10, '{"v":1,"path":"/ok.txt","size":1,"sha256":"h","mtime":"2026-01-01T00:00:00Z"}'),
+            ],
+          };
+        }
+        return {'messages': []};
+      };
+
+      final scanned = await retrySvc.scanHistory(-100);
+      expect(scanned, 1);
+      expect(delays, [
+        const Duration(seconds: 2),
+        const Duration(seconds: 2),
+        const Duration(seconds: 6),
+      ]);
+    });
+
+    test('does not retry permanent TdException 400', () async {
+      final delays = <Duration>[];
+      final retrySvc = ChannelService(
+        td,
+        db,
+        maxPageAttempts: 3,
+        delay: (d) async => delays.add(d),
+      );
+      var calls = 0;
+      td.onSend = (req) async {
+        calls++;
+        throw TdException(400, 'Bad Request');
+      };
+
+      await expectLater(retrySvc.scanHistory(-100), throwsA(isA<TdException>()));
+      expect(calls, 1);
+      expect(delays, isEmpty);
+    });
+
+    test('cancelling forceFull rescan clears partial checkpoint when lastKnown > 0', () async {
+      await db.upsert(f(50, '/existing.txt'));
+      await db.setLastMessageId(50);
+      var cancelled = false;
+      td.onSend = (req) async {
+        if (req['@type'] != 'getChatHistory') return {'@type': 'ok'};
+        cancelled = true;
+        return {
+          'messages': [
+            docMessage(50, '{"v":1,"path":"/existing.txt","size":1,"sha256":"h","mtime":"2026-01-01T00:00:00Z"}'),
+          ],
+        };
+      };
+
+      await svc.scanHistory(
+        -100,
+        forceFull: true,
+        isCancelled: () => cancelled,
+      );
+      expect(await db.getSyncCheckpoint(), isNull);
     });
   });
 }

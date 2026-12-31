@@ -38,6 +38,22 @@ void main() {
     expect(ui.sortDirection, SortDirection.ascending);
   });
 
+  test('setSortDirection sets direction and avoids redundant notifications', () {
+    final ui = DriveUiProvider();
+    var calls = 0;
+    ui.addListener(() => calls++);
+
+    ui.setSortDirection(SortDirection.ascending);
+    expect(calls, 0);
+
+    ui.setSortDirection(SortDirection.descending);
+    expect(ui.sortDirection, SortDirection.descending);
+    expect(calls, 1);
+
+    ui.setSortDirection(SortDirection.descending);
+    expect(calls, 1);
+  });
+
   test('toggleViewMode switches list and grid', () {
     final ui = DriveUiProvider();
     expect(ui.viewMode, VaultViewMode.list);
@@ -118,5 +134,16 @@ void main() {
     expect(ui.resultFolder, isNull);
     expect(ui.searchOffset, 0);
     expect(ui.selectedMessageIds, isEmpty);
+  });
+
+  test('selectAll replaces selection and updates lastSelectedMessageId', () {
+    final ui = DriveUiProvider()..selectOnly(99);
+    ui.selectAll([1, 2, 3]);
+    expect(ui.selectedMessageIds, {1, 2, 3});
+    expect(ui.lastSelectedMessageId, 3);
+
+    ui.selectAll(const []);
+    expect(ui.selectedMessageIds, isEmpty);
+    expect(ui.lastSelectedMessageId, isNull);
   });
 }

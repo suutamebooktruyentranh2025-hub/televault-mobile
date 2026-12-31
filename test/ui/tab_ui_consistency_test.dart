@@ -160,6 +160,11 @@ void main() {
       if (h.tempDir.existsSync()) h.tempDir.deleteSync(recursive: true);
     });
 
+    await tester.runAsync(
+      () => h.db.setVisibleTabIds(['vault', 'shared', 'tags', 'trash', 'settings']),
+    );
+    h.settings.visibleTabIds = ['vault', 'shared', 'tags', 'trash', 'settings'];
+
     await tester.pumpWidget(
       MultiProvider(
         providers: [
@@ -417,9 +422,33 @@ void main() {
     expect(find.byType(DriveBreadcrumb), findsNothing);
     expect(tester.takeException(), isNull);
 
-    // Default bottom nav has 5 destinations (no Transfers yet)
+    // Default bottom nav has 4 destinations (Vault, Library, Shared, Settings)
+    expect(find.byKey(const ValueKey<String>('nav-dest-vault')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('nav-dest-downloads')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('nav-dest-shared')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('nav-dest-settings')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('nav-dest-tags')), findsNothing);
     expect(find.byKey(const ValueKey<String>('nav-dest-transfers')), findsNothing);
-    expect(find.byKey(const ValueKey<String>('nav-dest-tags')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('nav-dest-trash')), findsNothing);
+    expect(
+      AppTabSettings.defaultVisibleTabIds,
+      [
+        AppTabSettings.tabVault,
+        AppTabSettings.tabDownloads,
+        AppTabSettings.tabShared,
+        AppTabSettings.tabSettings,
+      ],
+    );
+    expect(
+      AppTabSettings.allTabIds
+          .where((id) => !AppTabSettings.defaultVisibleTabIds.contains(id))
+          .toList(),
+      [
+        AppTabSettings.tabTags,
+        AppTabSettings.tabTransfers,
+        AppTabSettings.tabTrash,
+      ],
+    );
 
     // Open Settings tab and expand Bottom tabs customization
     await tester.tap(find.byKey(const ValueKey<String>('nav-dest-settings')));
@@ -460,17 +489,17 @@ void main() {
       findsOneWidget,
     );
 
-    // Hide Tags tab
-    final visibleTags = find.byKey(const ValueKey<String>('visible-tab-tags'));
-    await tester.ensureVisible(visibleTags);
+    // Hide Shared tab
+    final visibleShared = find.byKey(const ValueKey<String>('visible-tab-shared'));
+    await tester.ensureVisible(visibleShared);
     await tester.pumpAndSettle();
-    await tester.tap(visibleTags);
+    await tester.tap(visibleShared);
     await tester.pumpAndSettle();
     expect(
       h.settings.visibleTabIds,
-      isNot(contains(AppTabSettings.tabTags)),
+      isNot(contains(AppTabSettings.tabShared)),
     );
-    expect(find.byKey(const ValueKey<String>('nav-dest-tags')), findsNothing);
+    expect(find.byKey(const ValueKey<String>('nav-dest-shared')), findsNothing);
 
     // Verify persisted in IndexDb
     expect(

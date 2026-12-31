@@ -5,6 +5,7 @@ import 'package:televault/services/telegram/td_client.dart';
 class ScriptedTd implements TdSender {
   final Map<String, List<Map<String, dynamic>>> responses = {};
   final Map<String, Object> throwOn = {};
+  Future<Map<String, dynamic>> Function(Map<String, dynamic> request)? onSend;
   final sent = <Map<String, dynamic>>[];
   final updateCtrl = StreamController<Map<String, dynamic>>.broadcast();
 
@@ -14,6 +15,8 @@ class ScriptedTd implements TdSender {
   @override
   Future<Map<String, dynamic>> send(Map<String, dynamic> request) async {
     sent.add(request);
+    final handler = onSend;
+    if (handler != null) return handler(request);
     final type = request['@type'] as String;
     final err = throwOn[type];
     if (err != null) {

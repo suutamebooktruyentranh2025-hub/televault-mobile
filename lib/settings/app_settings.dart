@@ -26,19 +26,18 @@ final class AppTabSettings {
 
   static const List<String> allTabIds = <String>[
     tabVault,
-    tabShared,
-    tabTags,
-    tabTrash,
-    tabSettings,
-    tabTransfers,
     tabDownloads,
+    tabShared,
+    tabSettings,
+    tabTags,
+    tabTransfers,
+    tabTrash,
   ];
 
   static const List<String> defaultVisibleTabIds = <String>[
     tabVault,
+    tabDownloads,
     tabShared,
-    tabTags,
-    tabTrash,
     tabSettings,
   ];
 

@@ -11,6 +11,11 @@ import '../widgets/app_ui_components.dart';
 class TelegramApiSetupScreen extends StatefulWidget {
   const TelegramApiSetupScreen({super.key});
 
+  static final RegExp apiHashPattern = RegExp(r'^[0-9a-fA-F]{32}$');
+
+  static bool isValidApiHash(String value) =>
+      apiHashPattern.hasMatch(value.trim());
+
   @override
   State<TelegramApiSetupScreen> createState() => _TelegramApiSetupScreenState();
 }
@@ -19,6 +24,21 @@ class _TelegramApiSetupScreenState extends State<TelegramApiSetupScreen> {
   final _apiIdController = TextEditingController();
   final _apiHashController = TextEditingController();
   bool _busy = false;
+  String? _localErrorKey;
+
+  @override
+  void initState() {
+    super.initState();
+    final session = context.read<SessionProvider>();
+    final draftId = session.draftApiId;
+    if (draftId != null && draftId > 0) {
+      _apiIdController.text = '$draftId';
+    }
+    final draftHash = session.draftApiHash;
+    if (draftHash != null && draftHash.isNotEmpty) {
+      _apiHashController.text = draftHash;
+    }
+  }
 
   @override
   void dispose() {
@@ -36,12 +56,24 @@ class _TelegramApiSetupScreenState extends State<TelegramApiSetupScreen> {
 
   Future<void> _submit() async {
     if (_busy) return;
-    setState(() => _busy = true);
+    final apiId = int.tryParse(_apiIdController.text.trim()) ?? 0;
+    final apiHash = _apiHashController.text.trim();
+    if (apiId <= 0 || apiHash.isEmpty) {
+      setState(() => _localErrorKey = 'telegram_api_invalid');
+      return;
+    }
+    if (!TelegramApiSetupScreen.isValidApiHash(apiHash)) {
+      setState(() => _localErrorKey = 'telegram_api_hash_invalid');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _localErrorKey = null;
+    });
     try {
-      final apiId = int.tryParse(_apiIdController.text.trim()) ?? 0;
       await context.read<SessionProvider>().submitTelegramApiCredentials(
             apiId: apiId,
-            apiHash: _apiHashController.text.trim(),
+            apiHash: apiHash,
           );
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -57,7 +89,7 @@ class _TelegramApiSetupScreenState extends State<TelegramApiSetupScreen> {
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
 
-    final errorKey = session.telegramApiError;
+    final errorKey = _localErrorKey ?? session.telegramApiError;
     final errorText = errorKey == null ? null : (s[errorKey] ?? errorKey);
 
     return Scaffold(
@@ -157,6 +189,11 @@ class _TelegramApiSetupScreenState extends State<TelegramApiSetupScreen> {
                             inputFormatters: [
                               FilteringTextInputFormatter.digitsOnly,
                             ],
+                            onChanged: (_) {
+                              if (_localErrorKey != null) {
+                                setState(() => _localErrorKey = null);
+                              }
+                            },
                             decoration: InputDecoration(
                               hintText: s['telegram_api_id_hint']!,
                             ),
@@ -172,6 +209,11 @@ class _TelegramApiSetupScreenState extends State<TelegramApiSetupScreen> {
                           const SizedBox(height: 8),
                           TextField(
                             controller: _apiHashController,
+                            onChanged: (_) {
+                              if (_localErrorKey != null) {
+                                setState(() => _localErrorKey = null);
+                              }
+                            },
                             decoration: InputDecoration(
                               hintText: s['telegram_api_hash_hint']!,
                               errorText: errorText,

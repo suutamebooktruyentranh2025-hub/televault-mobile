@@ -52,10 +52,42 @@ class MainActivity : FlutterFragmentActivity() {
         super.onDestroy()
     }
 
+    private fun isMostlyBlack(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return true
+        val sampleCols = min(16, w)
+        val sampleRows = min(16, h)
+        var opaqueCount = 0
+        var lumaSum = 0.0
+        var brightCount = 0
+        for (ry in 0 until sampleRows) {
+            val y = ((ry + 0.5) * h / sampleRows).toInt().coerceIn(0, h - 1)
+            for (rx in 0 until sampleCols) {
+                val x = ((rx + 0.5) * w / sampleCols).toInt().coerceIn(0, w - 1)
+                val px = bitmap.getPixel(x, y)
+                val a = (px ushr 24) and 0xFF
+                if (a == 0) continue
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                val luma = 0.299 * r + 0.587 * g + 0.114 * b
+                opaqueCount++
+                lumaSum += luma
+                if (luma > 24.0) brightCount++
+            }
+        }
+        if (opaqueCount == 0) return false
+        val meanLuma = lumaSum / opaqueCount
+        val brightRatio = brightCount.toDouble() / opaqueCount
+        return meanLuma < 16.0 && brightRatio < 0.05
+    }
+
     private fun extractThumbnailBytes(uriString: String, maxSide: Int): ByteArray? {
         val retriever = MediaMetadataRetriever()
         var dataSource: LoopbackRangeMediaDataSource? = null
         var frame: Bitmap? = null
+        var fallbackFrame: Bitmap? = null
         var scaled: Bitmap? = null
         return try {
             when {
@@ -73,15 +105,67 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             }
 
-            frame = retriever.getFrameAtTime(
-                1_000_000L,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            ) ?: retriever.getFrameAtTime(
-                0L,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            ) ?: retriever.frameAtTime
+            val durationMs = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_DURATION,
+            )?.toLongOrNull() ?: 0L
+            val durationUs = durationMs * 1000L
+            val maxUs = if (durationUs > 0L) durationUs - 1L else 0L
+            val rawCandidates = if (durationUs > 0L) {
+                listOf(
+                    min(durationUs / 6L, 5_000_000L),
+                    durationUs / 3L,
+                    durationUs / 2L,
+                    1_000_000L,
+                    0L,
+                )
+            } else {
+                listOf(3_000_000L, 8_000_000L, 1_000_000L, 0L)
+            }
+            val candidates = rawCandidates
+                .map { if (maxUs > 0L) it.coerceIn(0L, maxUs) else max(0L, it) }
+                .distinct()
 
-            val raw = frame ?: return null
+            for (timeUs in candidates) {
+                val candidate = try {
+                    retriever.getFrameAtTime(
+                        timeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    )
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                if (!isMostlyBlack(candidate)) {
+                    frame = candidate
+                    break
+                }
+                if (fallbackFrame == null) {
+                    fallbackFrame = candidate
+                } else if (candidate !== fallbackFrame) {
+                    candidate.recycle()
+                }
+            }
+
+            if (frame == null && durationUs > 2_000_000L) {
+                val exactUs = min(durationUs / 3L, 10_000_000L).coerceIn(0L, maxUs)
+                val exact = try {
+                    retriever.getFrameAtTime(
+                        exactUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST,
+                    )
+                } catch (_: Throwable) {
+                    null
+                }
+                if (exact != null) {
+                    if (!isMostlyBlack(exact) || fallbackFrame == null) {
+                        frame = exact
+                    } else {
+                        exact.recycle()
+                    }
+                }
+            }
+
+            val raw = frame ?: fallbackFrame ?: retriever.frameAtTime ?: return null
+            if (frame == null) frame = raw
             val largest = max(raw.width, raw.height)
             val target = if (largest > maxSide && largest > 0) {
                 val ratio = maxSide.toFloat() / largest.toFloat()
@@ -99,8 +183,11 @@ class MainActivity : FlutterFragmentActivity() {
             null
         } finally {
             try {
-                if (scaled != null && scaled !== frame) {
+                if (scaled != null && scaled !== frame && scaled !== fallbackFrame) {
                     scaled?.recycle()
+                }
+                if (fallbackFrame != null && fallbackFrame !== frame) {
+                    fallbackFrame?.recycle()
                 }
                 frame?.recycle()
             } catch (_: Throwable) {

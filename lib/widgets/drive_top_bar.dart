@@ -722,7 +722,7 @@ final class _HeaderSectionPill extends StatelessWidget {
     final cs = theme.colorScheme;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final double maxLabelWidth =
-        screenWidth >= 600 ? 220.0 : (screenWidth < 360 ? 96.0 : 148.0);
+        screenWidth >= 600 ? 220.0 : (screenWidth < 360 ? 84.0 : 148.0);
 
     return DecoratedBox(
       decoration: BoxDecoration(

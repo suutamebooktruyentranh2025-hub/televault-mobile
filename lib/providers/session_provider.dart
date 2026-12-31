@@ -35,6 +35,8 @@ class SessionProvider extends ChangeNotifier {
   String? authNoticeKey;
   String? syncError;
   String? telegramApiError;
+  int? draftApiId;
+  String? draftApiHash;
   int scannedCount = 0;
 
   late Bootstrap boot;
@@ -78,6 +80,9 @@ class SessionProvider extends ChangeNotifier {
   bool _disposed = false;
 
   bool get hasBoot => _bootInitialized;
+
+  bool get canEditTelegramApiCredentials =>
+      compileTimeTelegramCredentials() == null;
 
   List<AccountInfo> get savedAccounts =>
       _bootInitialized ? boot.accountManager.accounts : const [];
@@ -193,6 +198,8 @@ class SessionProvider extends ChangeNotifier {
     }
 
     _bootBusy = true;
+    draftApiId = apiId;
+    draftApiHash = apiHash;
     final gen = ++_bootGeneration;
     try {
       await _credentialsStore.save(apiId: apiId, apiHash: apiHash);
@@ -311,98 +318,115 @@ class SessionProvider extends ChangeNotifier {
       return;
     }
     if (s == tg.AuthState.ready) {
-      await _teardownSession(closeBootstrap: false);
-      final gen = _syncGeneration;
-      phase = SessionPhase.syncing;
-      _safeNotify();
-      try {
-        final ch = ChannelService(boot.td, boot.db);
-        final chatId = await ch.resolveVaultChatId();
-        if (gen != _syncGeneration || _disposed) {
-          await ch.dispose();
-          return;
-        }
-        ch.listenUpdates(chatId);
-        await boot.db.deleteTemporaryMessageIds();
-        if (gen != _syncGeneration || _disposed) {
-          await ch.dispose();
-          return;
-        }
-        await ch.scanHistory(chatId, onProgress: (n) {
-          if (gen != _syncGeneration || _disposed) return;
-          scannedCount = n;
-          _safeNotify();
-        });
-        if (gen != _syncGeneration || _disposed) {
-          await ch.dispose();
-          return;
-        }
-        channel = ch;
-        vault = VaultService(
-          td: boot.td,
-          db: boot.db,
-          channel: ch,
-          queue: queue,
-          chatId: chatId,
-          legacyTdApi: boot.legacyTdApi,
-        );
-        _primaryChannel = ch;
-        _primaryVault = vault;
-        _primaryVaultChatId = chatId;
-        _activeVaultDb = boot.db;
-        try {
-          final chat = await boot.td.send({'@type': 'getChat', 'chat_id': chatId});
-          final title = (chat['title'] as String?)?.trim();
-          if (title != null && title.isNotEmpty) {
-            _primaryVaultTitle = title;
-          }
-        } catch (_) {
-          // Keep default title when getChat is unavailable.
-        }
-        await vault!.resumePendingJournal();
-        if (gen != _syncGeneration || _disposed) return;
-        await vault!.resolveConflictsNow();
-        if (gen != _syncGeneration || _disposed) return;
-        final autoResume = await boot.db.getAutoResumeTransfers();
-        await vault!.restorePendingTransfers(autoStart: autoResume);
-        if (gen != _syncGeneration || _disposed) return;
-        _changesSub = ch.changes.stream.listen((_) {
-          vault?.resolveConflictsNow();
-        });
-        _previousAccountId = null;
-        _pendingAddedAccountId = null;
-        final activeAccountIdAtSync = boot.accountManager.activeAccountId;
-        try {
-          final me = await boot.td.send({'@type': 'getMe'});
-          if (gen != _syncGeneration || _disposed) return;
-          final firstName = (me['first_name'] as String? ?? '').trim();
-          final lastName = (me['last_name'] as String? ?? '').trim();
-          final fullName = [firstName, lastName].where((s) => s.isNotEmpty).join(' ');
-          final usernames = me['usernames'] as Map<String, dynamic>?;
-          final editable = (usernames?['editable_username'] as String?) ??
-              (me['username'] as String?);
-          final clearUser = editable == null || editable.trim().isEmpty;
-          if (activeAccountIdAtSync != null && fullName.isNotEmpty) {
-            boot.accountManager.addOrUpdateAccount(
-              activeAccountIdAtSync,
-              name: fullName,
-              username: clearUser ? null : editable,
-              clearUsername: clearUser,
-            );
-          }
-        } catch (_) {
-          if (gen != _syncGeneration || _disposed) return;
-          // Keep existing account metadata when getMe is unavailable.
-        }
-        if (gen != _syncGeneration || _disposed) return;
-        authNoticeKey = null;
-        phase = SessionPhase.ready;
-      } catch (e, st) {
-        if (gen != _syncGeneration || _disposed) return;
-        syncError = e.toString();
-        phase = SessionPhase.auth;
-        debugPrint('TeleVault sync failed: $e\n$st');
+      await _syncActiveSession();
+      return;
+    }
+    _safeNotify();
+  }
+
+  /// Retries vault sync when the user is already authenticated with Telegram
+  /// (`authState == AuthState.ready`) after a transient sync failure.
+  Future<void> retrySync() async {
+    if (!_bootInitialized ||
+        authState != tg.AuthState.ready ||
+        phase == SessionPhase.syncing) {
+      return;
+    }
+    await _syncActiveSession();
+  }
+
+  Future<void> _syncActiveSession() async {
+    await _teardownSession(closeBootstrap: false);
+    final gen = _syncGeneration;
+    phase = SessionPhase.syncing;
+    _safeNotify();
+    try {
+      final ch = ChannelService(boot.td, boot.db);
+      final chatId = await ch.resolveVaultChatId();
+      if (gen != _syncGeneration || _disposed) {
+        await ch.dispose();
+        return;
       }
+      ch.listenUpdates(chatId);
+      await boot.db.deleteTemporaryMessageIds();
+      if (gen != _syncGeneration || _disposed) {
+        await ch.dispose();
+        return;
+      }
+      await ch.scanHistory(chatId, onProgress: (n) {
+        if (gen != _syncGeneration || _disposed) return;
+        scannedCount = n;
+        _safeNotify();
+      });
+      if (gen != _syncGeneration || _disposed) {
+        await ch.dispose();
+        return;
+      }
+      channel = ch;
+      vault = VaultService(
+        td: boot.td,
+        db: boot.db,
+        channel: ch,
+        queue: queue,
+        chatId: chatId,
+        legacyTdApi: boot.legacyTdApi,
+      );
+      _primaryChannel = ch;
+      _primaryVault = vault;
+      _primaryVaultChatId = chatId;
+      _activeVaultDb = boot.db;
+      try {
+        final chat = await boot.td.send({'@type': 'getChat', 'chat_id': chatId});
+        final title = (chat['title'] as String?)?.trim();
+        if (title != null && title.isNotEmpty) {
+          _primaryVaultTitle = title;
+        }
+      } catch (_) {
+        // Keep default title when getChat is unavailable.
+      }
+      await vault!.resumePendingJournal();
+      if (gen != _syncGeneration || _disposed) return;
+      await vault!.resolveConflictsNow();
+      if (gen != _syncGeneration || _disposed) return;
+      final autoResume = await boot.db.getAutoResumeTransfers();
+      await vault!.restorePendingTransfers(autoStart: autoResume);
+      if (gen != _syncGeneration || _disposed) return;
+      _changesSub = ch.changes.stream.listen((_) {
+        vault?.resolveConflictsNow();
+      });
+      _previousAccountId = null;
+      _pendingAddedAccountId = null;
+      final activeAccountIdAtSync = boot.accountManager.activeAccountId;
+      try {
+        final me = await boot.td.send({'@type': 'getMe'});
+        if (gen != _syncGeneration || _disposed) return;
+        final firstName = (me['first_name'] as String? ?? '').trim();
+        final lastName = (me['last_name'] as String? ?? '').trim();
+        final fullName = [firstName, lastName].where((s) => s.isNotEmpty).join(' ');
+        final usernames = me['usernames'] as Map<String, dynamic>?;
+        final editable = (usernames?['editable_username'] as String?) ??
+            (me['username'] as String?);
+        final clearUser = editable == null || editable.trim().isEmpty;
+        if (activeAccountIdAtSync != null && fullName.isNotEmpty) {
+          boot.accountManager.addOrUpdateAccount(
+            activeAccountIdAtSync,
+            name: fullName,
+            username: clearUser ? null : editable,
+            clearUsername: clearUser,
+          );
+        }
+      } catch (_) {
+        if (gen != _syncGeneration || _disposed) return;
+        // Keep existing account metadata when getMe is unavailable.
+      }
+      if (gen != _syncGeneration || _disposed) return;
+      authNoticeKey = null;
+      phase = SessionPhase.ready;
+    } catch (e, st) {
+      if (gen != _syncGeneration || _disposed) return;
+      syncError = e.toString();
+      phase = SessionPhase.auth;
+      debugPrint('TeleVault sync failed: $e\n$st');
     }
     _safeNotify();
   }
@@ -420,7 +444,12 @@ class SessionProvider extends ChangeNotifier {
 
   String _formatAuthError(Object e) {
     final s = e.toString();
-    if (s.contains('406') && s.toUpperCase().contains('UPDATE_APP')) {
+    final upper = s.toUpperCase();
+    if (upper.contains('API_ID_INVALID') ||
+        upper.contains('API_HASH_INVALID')) {
+      return 'auth_api_invalid_hint';
+    }
+    if (s.contains('406') && upper.contains('UPDATE_APP')) {
       return 'TDLib quá cũ — Telegram không cho đăng nhập.\n'
           'Chạy trong terminal:\n'
           './tool/build_tdlib_macos.sh\n'
@@ -553,6 +582,29 @@ class SessionProvider extends ChangeNotifier {
     }
   }
 
+  Future<void> editTelegramApiCredentials() async {
+    if (!canEditTelegramApiCredentials) return;
+    final gen = ++_bootGeneration;
+    _bootBusy = true;
+    try {
+      final stored = await _credentialsStore.load();
+      draftApiId ??= stored?.apiId;
+      draftApiHash ??= stored?.apiHash;
+      await _teardownSession(closeBootstrap: true, resetQueue: true);
+      if (gen != _bootGeneration || _disposed) return;
+      authState = tg.AuthState.starting;
+      authError = null;
+      bootError = null;
+      bootErrorIsEncryptionKey = false;
+      authNoticeKey = null;
+      telegramApiError = null;
+      phase = SessionPhase.telegramApiSetup;
+      _safeNotify();
+    } finally {
+      if (gen == _bootGeneration) _bootBusy = false;
+    }
+  }
+
   Future<void> signOutAll() async {
     final gen = ++_bootGeneration;
     _bootBusy = true;
@@ -574,6 +626,8 @@ class SessionProvider extends ChangeNotifier {
       bootErrorIsEncryptionKey = false;
       authNoticeKey = null;
       telegramApiError = null;
+      draftApiId = null;
+      draftApiHash = null;
       phase = SessionPhase.telegramApiSetup;
       _safeNotify();
     } finally {

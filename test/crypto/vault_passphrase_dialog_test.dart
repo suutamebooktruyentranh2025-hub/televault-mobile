@@ -125,6 +125,200 @@ void main() {
     expect(await tester.runAsync(keyService.isUnlocked), isTrue);
   });
 
+  testWidgets('ensureVaultPassphraseConfigured shows 2-field setup first, then 1-field unlock after lockDevice', (tester) async {
+    bool? result;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async {
+              result = await ensureVaultPassphraseConfigured(
+                context,
+                keyService: keyService,
+                primaryChatId: originChatId,
+              );
+            },
+            child: const Text('ensure'),
+          ),
+        ),
+      ),
+    ));
+
+    // First time: 2 fields (passphrase + confirm).
+    await tester.tap(find.text('ensure'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsNWidgets(2));
+    await tester.enterText(find.byType(TextField).at(0), correctPassphrase);
+    await tester.enterText(find.byType(TextField).at(1), correctPassphrase);
+    await tester.tap(find.text(viStrings()['tvenc_action_save_passphrase']!));
+    for (var i = 0; i < 40 && result == null; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    expect(result, isTrue);
+
+    // Lock device: subsequent ensure shows 1-field unlock dialog, NOT 2-field setup.
+    await tester.runAsync(keyService.lockDevice);
+    result = null;
+    await tester.tap(find.text('ensure'));
+    for (var i = 0; i < 40 && find.byType(TextField).evaluate().isEmpty; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), 'wrong-pass');
+    await tester.tap(find.text(viStrings()['tvenc_action_unlock']!));
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+      if (find.text(viStrings()['tvenc_error_wrong_passphrase']!).evaluate().isNotEmpty) break;
+    }
+    expect(find.text(viStrings()['tvenc_error_wrong_passphrase']!), findsOneWidget);
+    expect(result, isNull);
+
+    await tester.enterText(find.byType(TextField), correctPassphrase);
+    await tester.tap(find.text(viStrings()['tvenc_action_unlock']!));
+    for (var i = 0; i < 40 && result == null; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    expect(result, isTrue);
+    expect(await tester.runAsync(keyService.isUnlocked), isTrue);
+  });
+
+  testWidgets('ensureVaultPassphraseConfigured unlocks directly via biometrics when enrolled', (tester) async {
+    const channel = MethodChannel('com.televault.televault/tvenc');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    Uint8List? stored;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'available') return true;
+      if (call.method == 'store') {
+        stored = Uint8List.fromList(call.arguments['key'] as Uint8List);
+        return true;
+      }
+      if (call.method == 'read') return stored;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await tester.runAsync(() async {
+      await keyService.setBiometricsEnabled(true);
+      await keyService.savePassphrase(correctPassphrase, primaryChatId: originChatId);
+      await keyService.lockDevice();
+    });
+
+    bool? result;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async {
+              result = await ensureVaultPassphraseConfigured(
+                context,
+                keyService: keyService,
+                primaryChatId: originChatId,
+              );
+            },
+            child: const Text('ensure-bio'),
+          ),
+        ),
+      ),
+    ));
+
+    await tester.tap(find.text('ensure-bio'));
+    for (var i = 0; i < 40 && result == null; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    expect(find.byType(Dialog), findsNothing);
+    expect(result, isTrue);
+    expect(await tester.runAsync(keyService.isUnlocked), isTrue);
+  });
+
+  testWidgets('ensureVaultPassphraseConfigured skips biometrics when already unlocked for chat', (tester) async {
+    const channel = MethodChannel('com.televault.televault/tvenc');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    Uint8List? stored;
+    var readCalls = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'available') return true;
+      if (call.method == 'store') {
+        stored = Uint8List.fromList(call.arguments['key'] as Uint8List);
+        return true;
+      }
+      if (call.method == 'read') {
+        readCalls++;
+        return stored;
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await tester.runAsync(() async {
+      await keyService.setBiometricsEnabled(true);
+      await keyService.savePassphrase(correctPassphrase, primaryChatId: originChatId);
+      await keyService.lockDevice();
+      expect(await keyService.unlockVaultWithBiometrics(primaryChatId: originChatId), isTrue);
+    });
+    expect(readCalls, 1);
+
+    bool? sameChatResult;
+    bool? otherChatResult;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => Column(
+            children: [
+              TextButton(
+                onPressed: () async {
+                  sameChatResult = await ensureVaultPassphraseConfigured(
+                    context,
+                    keyService: keyService,
+                    primaryChatId: originChatId,
+                  );
+                },
+                child: const Text('same-chat'),
+              ),
+              TextButton(
+                onPressed: () async {
+                  otherChatResult = await ensureVaultPassphraseConfigured(
+                    context,
+                    keyService: keyService,
+                    primaryChatId: originChatId + 1,
+                  );
+                },
+                child: const Text('other-chat'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ));
+
+    await tester.tap(find.text('same-chat'));
+    for (var i = 0; i < 20 && sameChatResult == null; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump();
+    }
+    expect(sameChatResult, isTrue);
+    expect(readCalls, 1); // Did NOT prompt biometrics again!
+
+    // For a different chat with only biometric master cached for originChatId,
+    // it prompts instead of silently returning true with a null master secret.
+    await tester.tap(find.text('other-chat'));
+    for (var i = 0; i < 40 && find.byType(Dialog).evaluate().isEmpty; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+    }
+    expect(otherChatResult, isNull);
+    expect(find.byType(Dialog), findsOneWidget);
+  });
+
   testWidgets(
     'showUnlockEncryptedVideoDialog shows inline error on wrong passphrase, '
     'then unlocks and saves to Keychain on matching passphrase',

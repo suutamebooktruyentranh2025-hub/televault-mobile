@@ -41,6 +41,18 @@ class JournalItem {
   const JournalItem(this.id, this.op, this.args);
 }
 
+class SyncCheckpoint {
+  final int cursorMessageId;
+  final int maxMessageId;
+  final int scannedCount;
+
+  const SyncCheckpoint({
+    required this.cursorMessageId,
+    required this.maxMessageId,
+    required this.scannedCount,
+  });
+}
+
 class IndexDb {
   final Database _db;
   IndexDb._(this._db);
@@ -229,6 +241,79 @@ class IndexDb {
           await tx.insert('file_tags', {'message_id': e.messageId, 'tag': t});
         }
       }
+    });
+  }
+
+  /// Inserts or updates multiple entries in a single SQLite transaction,
+  /// preserving existing local cache metadata when incoming `localPath` is null.
+  Future<void> upsertBatch(List<VaultEntry> entries) async {
+    if (entries.isEmpty) return;
+    await _db.transaction((tx) async {
+      final uniqueIds = entries.map((e) => e.messageId).toSet().toList(growable: false);
+      final prevById = <int, Map<String, Object?>>{};
+      const chunkSize = 500;
+      for (var i = 0; i < uniqueIds.length; i += chunkSize) {
+        final end = (i + chunkSize < uniqueIds.length) ? i + chunkSize : uniqueIds.length;
+        final chunk = uniqueIds.sublist(i, end);
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        final rows = await tx.query(
+          'files',
+          columns: ['message_id', 'local_path', 'last_used', 'td_file_id'],
+          where: 'message_id IN ($placeholders)',
+          whereArgs: chunk,
+        );
+        for (final r in rows) {
+          prevById[r['message_id'] as int] = Map<String, Object?>.from(r);
+        }
+      }
+
+      final batch = tx.batch();
+      for (final e in entries) {
+        final prev = prevById[e.messageId];
+        final mergedLocalPath = e.localPath ?? prev?['local_path'] as String?;
+        final mergedLastUsed = prev?['last_used'] as String?;
+        final mergedTdFileId = prev?['td_file_id'] as int?;
+        prevById[e.messageId] = {
+          'message_id': e.messageId,
+          'local_path': mergedLocalPath,
+          'last_used': mergedLastUsed,
+          'td_file_id': mergedTdFileId,
+        };
+        batch.insert(
+          'files',
+          {
+            'message_id': e.messageId,
+            'path': e.path,
+            'size': e.size,
+            'sha256': e.sha256,
+            'mtime': e.mtime.toIso8601String(),
+            'local_path': mergedLocalPath,
+            'last_used': mergedLastUsed,
+            'td_file_id': mergedTdFileId,
+            'parts': e.parts != null
+                ? jsonEncode(e.parts!.map((p) => p.toJson()).toList())
+                : null,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        batch.delete('file_tags', where: 'message_id = ?', whereArgs: [e.messageId]);
+        if (e.isDir) {
+          batch.delete('folder_tags', where: 'folder_path = ?', whereArgs: [e.path]);
+          for (final t in e.tags) {
+            batch.insert(
+              'folder_tags',
+              {'folder_path': e.path, 'tag': t},
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+            batch.insert(
+              'file_tags',
+              {'message_id': e.messageId, 'tag': t},
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          }
+        }
+      }
+      await batch.commit(noResult: true);
     });
   }
 
@@ -836,6 +921,67 @@ class IndexDb {
   Future<void> setLastMessageId(int id) async {
     await _db.insert('kv', {'key': 'last_message_id', 'value': '$id'},
         conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  static const _syncCheckpointCursorKey = 'sync_checkpoint_cursor';
+  static const _syncCheckpointMaxIdKey = 'sync_checkpoint_max_id';
+  static const _syncCheckpointScannedKey = 'sync_checkpoint_scanned';
+
+  Future<SyncCheckpoint?> getSyncCheckpoint() async {
+    final rows = await _db.query(
+      'kv',
+      where: 'key IN (?, ?, ?)',
+      whereArgs: [
+        _syncCheckpointCursorKey,
+        _syncCheckpointMaxIdKey,
+        _syncCheckpointScannedKey,
+      ],
+    );
+    if (rows.isEmpty) return null;
+    final map = {for (final r in rows) r['key'] as String: r['value'] as String};
+    final cursor = int.tryParse(map[_syncCheckpointCursorKey] ?? '') ?? 0;
+    if (cursor <= 0) return null;
+    final maxId = int.tryParse(map[_syncCheckpointMaxIdKey] ?? '') ?? 0;
+    final scanned = int.tryParse(map[_syncCheckpointScannedKey] ?? '') ?? 0;
+    return SyncCheckpoint(
+      cursorMessageId: cursor,
+      maxMessageId: maxId,
+      scannedCount: scanned,
+    );
+  }
+
+  Future<void> setSyncCheckpoint(SyncCheckpoint cp) async {
+    await _db.transaction((tx) async {
+      await tx.insert(
+        'kv',
+        {'key': _syncCheckpointCursorKey, 'value': '${cp.cursorMessageId}'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await tx.insert(
+        'kv',
+        {'key': _syncCheckpointMaxIdKey, 'value': '${cp.maxMessageId}'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await tx.insert(
+        'kv',
+        {'key': _syncCheckpointScannedKey, 'value': '${cp.scannedCount}'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
+  }
+
+  Future<void> clearSyncCheckpoint() async {
+    await _db.transaction((tx) async {
+      await tx.delete(
+        'kv',
+        where: 'key IN (?, ?, ?)',
+        whereArgs: [
+          _syncCheckpointCursorKey,
+          _syncCheckpointMaxIdKey,
+          _syncCheckpointScannedKey,
+        ],
+      );
+    });
   }
 
   Future<AppThemePreference> getThemePreference() async {

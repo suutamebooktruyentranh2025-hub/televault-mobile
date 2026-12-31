@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../providers/app_settings_provider.dart';
 import '../providers/session_provider.dart';
@@ -98,6 +101,17 @@ Future<void> showVaultRescanDialog(
     progress.dispose();
   });
 
+  Future<void> setWakelock(bool enable) async {
+    try {
+      if (enable) {
+        await WakelockPlus.enable();
+      } else {
+        await WakelockPlus.disable();
+      }
+    } catch (_) {}
+  }
+
+  await setWakelock(true);
   try {
     final scanned = await channel.scanHistory(
       chatId,
@@ -129,6 +143,9 @@ Future<void> showVaultRescanDialog(
       );
     }
   } finally {
+    if (!session.queue.hasActiveTasks) {
+      unawaited(setWakelock(false));
+    }
     popDialogIfMounted();
   }
 }

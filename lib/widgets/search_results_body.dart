@@ -209,6 +209,10 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
 
   Future<void> _handleFileTap(VaultEntry entry, List<VaultEntry> visibleFiles) async {
     final ui = context.read<DriveUiProvider>();
+    if (AppBreakpoints.isCompact(context) && ui.selectedMessageIds.isNotEmpty) {
+      ui.toggleSelected(entry.messageId);
+      return;
+    }
     if (vaultRangeSelectModifierPressed() && ui.lastSelectedMessageId != null) {
       ui.selectRange(
         visibleFiles.map((e) => e.messageId).toList(),
@@ -560,6 +564,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                 sortField: ui.sortField,
                 sortDirection: ui.sortDirection,
                 onSort: ui.setSort,
+                onSortDirection: ui.setSortDirection,
                 labels: settings.labels,
               )
             else
@@ -622,6 +627,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                               : null,
                           searchPath: widget.vaultSearch ? _parentLabel(entry.parent) : null,
                           selected: ui.isSelected(entry.messageId),
+                          selectionMode: ui.selectedMessageIds.isNotEmpty,
                           onTap: () => _handleFileTap(entry, files),
                           onDoubleTap: isInTrash(entry.path)
                               ? () {}
@@ -666,6 +672,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                               : null,
                           searchPath: widget.vaultSearch ? _parentLabel(entry.parent) : null,
                           selected: ui.isSelected(entry.messageId),
+                          selectionMode: ui.selectedMessageIds.isNotEmpty,
                           onTap: () => _handleFileTap(entry, files),
                           onDoubleTap: isInTrash(entry.path)
                               ? () {}

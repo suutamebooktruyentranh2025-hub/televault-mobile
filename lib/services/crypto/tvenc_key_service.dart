@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:isolate';
+import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
@@ -111,6 +112,18 @@ class TvencKeyService {
   bool _deviceLocked = false;
   bool get isDeviceLocked => _deviceLocked;
   int _lifecycleEpoch = 0;
+  int _autoLockSuppressionDepth = 0;
+
+  /// Suppresses lifecycle-driven auto-lock while a system dialog (file picker,
+  /// biometric prompt, share sheet) temporarily pauses the app.
+  Future<T> runWithoutAutoLock<T>(Future<T> Function() action) async {
+    _autoLockSuppressionDepth++;
+    try {
+      return await action();
+    } finally {
+      _autoLockSuppressionDepth--;
+    }
+  }
 
   /// Incremented whenever the unlock session state may have changed.
   final ValueNotifier<int> sessionRevision = ValueNotifier<int>(0);
@@ -128,6 +141,7 @@ class TvencKeyService {
   }
 
   String get _passphraseKey => 'tvenc_passphrase_v1_$_accountKeyScope';
+  String get _verifierKey => 'tvenc_verifier_v1_$_accountKeyScope';
   String get _masterChatIndexKey => 'tvenc_master_chats_v1_$_accountKeyScope';
   String get _autoLockPolicyKey => 'tvenc_autolock_policy_v1_$_accountKeyScope';
   String _masterSecretKey(int chatId) =>
@@ -305,6 +319,21 @@ class TvencKeyService {
     return await hasSavedPassphrase() && epoch == _lockEpoch;
   }
 
+  /// Returns whether a master secret can be resolved for [chatId] without
+  /// prompting the user (RAM master secret, RAM passphrase, saved master
+  /// secret for [chatId], or saved passphrase).
+  Future<bool> isUnlockedForChat(int chatId) async {
+    await _enforceBackgroundTimeoutIfNeeded();
+    if (_deviceLocked) return false;
+    if (_masterSecretCache.containsKey(chatId)) return true;
+    if (_ramPassphrase != null && _ramPassphrase!.isNotEmpty) return true;
+    final epoch = _lockEpoch;
+    final storedMasterB64 = await _storage.read(_masterSecretKey(chatId));
+    if (epoch != _lockEpoch) return false;
+    if (storedMasterB64 != null && storedMasterB64.isNotEmpty) return true;
+    return await hasSavedPassphrase() && epoch == _lockEpoch;
+  }
+
   /// Clears the in-memory unlock session without touching saved policy or Keychain.
   void lockSession() {
     _lockEpoch++;
@@ -316,9 +345,10 @@ class TvencKeyService {
 
   /// Handles app moving to background (`paused` / `hidden` / `detached`).
   Future<void> onAppBackgrounded() async {
+    if (_autoLockSuppressionDepth > 0) return;
     final lcEpoch = ++_lifecycleEpoch;
     final policy = await getAutoLockPolicy();
-    if (_lifecycleEpoch != lcEpoch) return;
+    if (_lifecycleEpoch != lcEpoch || _autoLockSuppressionDepth > 0) return;
     final timeout = policy.timeoutDuration;
     if (timeout == null) return;
     if (timeout == Duration.zero) {
@@ -335,6 +365,7 @@ class TvencKeyService {
     _lifecycleEpoch++;
     final bgAt = _backgroundedAt;
     _backgroundedAt = null;
+    if (_autoLockSuppressionDepth > 0) return false;
     if (bgAt == null) return false;
 
     final policy = await getAutoLockPolicy();
@@ -363,6 +394,165 @@ class TvencKeyService {
     }
   }
 
+  Future<void> _writeVerifier(int chatId, Uint8List masterSecret) async {
+    final rng = Random.secure();
+    final salt = Uint8List.fromList(
+      List<int>.generate(16, (_) => rng.nextInt(256)),
+    );
+    final derived = await deriveFileKeyFromMaster(masterSecret, salt);
+    try {
+      await _storage.write(
+        _verifierKey,
+        jsonEncode({
+          'chatId': chatId,
+          'salt': base64Encode(salt),
+          'tag': base64Encode(derived.verificationTag),
+        }),
+      );
+    } finally {
+      _zeroBytes(derived.aesKeyBytes);
+    }
+  }
+
+  Future<({int chatId, Uint8List salt, Uint8List tag})?> _readVerifier() async {
+    final raw = await _storage.read(_verifierKey);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return null;
+      final chatId = decoded['chatId'];
+      final saltB64 = decoded['salt'];
+      final tagB64 = decoded['tag'];
+      if (chatId is! int || saltB64 is! String || tagB64 is! String) {
+        return null;
+      }
+      final salt = base64Decode(saltB64);
+      final tag = base64Decode(tagB64);
+      if (salt.isEmpty || tag.isEmpty) return null;
+      return (chatId: chatId, salt: salt, tag: tag);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  /// Returns whether a vault passphrase has been configured (unlocked or saved verifier).
+  Future<bool> hasConfiguredPassphrase() async {
+    if (await isUnlocked()) return true;
+    return (await _readVerifier()) != null;
+  }
+
+  /// Unlocks the vault session using the configured passphrase verifier.
+  ///
+  /// Throws [TvencWrongPassphraseException] if a verifier exists and does not match.
+  Future<bool> unlockVaultWithPassphrase(
+    String passphrase, {
+    required int primaryChatId,
+  }) async {
+    if (passphrase.isEmpty) {
+      throw ArgumentError.value(passphrase, 'passphrase', 'Must not be empty');
+    }
+    final epoch = _lockEpoch;
+    final verifier = await _readVerifier();
+    final masterSecret = await deriveMasterSecret(
+      passphrase,
+      originChatId: primaryChatId,
+    );
+
+    if (verifier != null) {
+      final verifyMaster = verifier.chatId == primaryChatId
+          ? masterSecret
+          : await deriveMasterSecret(passphrase, originChatId: verifier.chatId);
+      TvencDerivedFileKey? check;
+      try {
+        check = await deriveFileKeyFromMaster(verifyMaster, verifier.salt);
+        if (!_constantTimeEquals(check.verificationTag, verifier.tag)) {
+          _zeroBytes(masterSecret);
+          throw const TvencWrongPassphraseException();
+        }
+      } finally {
+        if (check != null) _zeroBytes(check.aesKeyBytes);
+        if (!identical(verifyMaster, masterSecret)) _zeroBytes(verifyMaster);
+      }
+    } else {
+      await _writeVerifier(primaryChatId, masterSecret);
+    }
+
+    if (_lockEpoch != epoch) {
+      _zeroBytes(masterSecret);
+      return false;
+    }
+
+    _deviceLocked = false;
+    final policy = await getAutoLockPolicy();
+    if (!policy.persistsInKeychain) {
+      _storeRamSession(passphrase, primaryChatId, masterSecret);
+      await _deletePersistedSecrets();
+      if (await _enrolled() != null) {
+        await _enroll(primaryChatId, Uint8List.fromList(masterSecret), epoch);
+      }
+      _notifySessionChanged();
+      return true;
+    }
+
+    await _replacePersistedPassphrase(
+      passphrase: passphrase,
+      chatId: primaryChatId,
+      masterSecret: masterSecret,
+      epoch: epoch,
+    );
+    if (await _enrolled() != null) {
+      await _enroll(primaryChatId, Uint8List.fromList(masterSecret), epoch);
+    }
+    _notifySessionChanged();
+    return true;
+  }
+
+  /// Unlocks the vault session via biometrics for [primaryChatId] when enrolled.
+  Future<bool> unlockVaultWithBiometrics({required int primaryChatId}) async {
+    final epoch = _lockEpoch;
+    Uint8List? master;
+    try {
+      final chats = await _enrolled();
+      if (chats == null || !chats.contains(primaryChatId) || epoch != _lockEpoch) {
+        return false;
+      }
+      final id = _bioId(primaryChatId);
+      try {
+        master = await TvencPlatform.read(id, biometricReason, biometricCancel);
+      } on PlatformException catch (e) {
+        if (e.code == 'invalidated' && epoch == _lockEpoch) {
+          _staleBiometrics.add(primaryChatId);
+        }
+        return false;
+      }
+      if (master == null || master.length != 32 || epoch != _lockEpoch) {
+        return false;
+      }
+      final verifier = await _readVerifier();
+      if (verifier != null && verifier.chatId == primaryChatId) {
+        final check = await deriveFileKeyFromMaster(master, verifier.salt);
+        try {
+          if (epoch != _lockEpoch ||
+              !_constantTimeEquals(check.verificationTag, verifier.tag)) {
+            if (epoch == _lockEpoch) _staleBiometrics.add(primaryChatId);
+            return false;
+          }
+        } finally {
+          _zeroBytes(check.aesKeyBytes);
+        }
+      }
+      _staleBiometrics.remove(primaryChatId);
+      _deviceLocked = false;
+      _storeRamMaster(primaryChatId, Uint8List.fromList(master));
+      _notifySessionChanged();
+      return true;
+    } on Exception {
+      return false;
+    } finally {
+      if (master != null) _zeroBytes(master);
+    }
+  }
+
   /// Persists [passphrase] (in Keychain only when policy is [TvencAutoLockPolicy.never],
   /// otherwise RAM-only) and caches its derived master secret for [primaryChatId].
   Future<void> savePassphrase(
@@ -383,9 +573,14 @@ class TvencKeyService {
       _zeroBytes(masterSecret);
       return;
     }
+    _deviceLocked = false;
+    await _writeVerifier(primaryChatId, masterSecret);
     if (!policy.persistsInKeychain) {
       _storeRamSession(passphrase, primaryChatId, masterSecret);
       await _deletePersistedSecrets();
+      if (await _enrolled() != null) {
+        await _enroll(primaryChatId, Uint8List.fromList(masterSecret), epoch);
+      }
       _notifySessionChanged();
       return;
     }
@@ -395,6 +590,9 @@ class TvencKeyService {
       masterSecret: masterSecret,
       epoch: epoch,
     );
+    if (await _enrolled() != null) {
+      await _enroll(primaryChatId, Uint8List.fromList(masterSecret), epoch);
+    }
     _notifySessionChanged();
   }
 

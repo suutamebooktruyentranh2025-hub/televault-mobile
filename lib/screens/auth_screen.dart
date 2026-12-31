@@ -15,6 +15,7 @@ class AuthScreen extends StatefulWidget {
   final String? errorText;
   final String? noticeText;
   final VoidCallback? onCancelAddAccount;
+  final VoidCallback? onEditApiCredentials;
   final List<AccountInfo> switchableAccounts;
   final String? activeAccountId;
   final ValueChanged<String>? onSwitchAccount;
@@ -28,6 +29,7 @@ class AuthScreen extends StatefulWidget {
     this.errorText,
     this.noticeText,
     this.onCancelAddAccount,
+    this.onEditApiCredentials,
     this.switchableAccounts = const [],
     this.activeAccountId,
     this.onSwitchAccount,
@@ -94,6 +96,14 @@ class _AuthScreenState extends State<AuthScreen> {
     final settings = context.watch<AppSettingsProvider>();
     final s = settings.labels;
     final (label, hint, obscure) = _labelsFor(s);
+    final rawError = widget.errorText;
+    final resolvedError = rawError == null
+        ? null
+        : (rawError == 'auth_api_invalid_hint' ||
+                rawError.toUpperCase().contains('API_ID_INVALID') ||
+                rawError.toUpperCase().contains('API_HASH_INVALID'))
+            ? (s['auth_api_invalid_hint'] ?? rawError)
+            : rawError;
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
@@ -249,7 +259,8 @@ class _AuthScreenState extends State<AuthScreen> {
                             autofocus: true,
                             decoration: InputDecoration(
                               hintText: hint,
-                              errorText: widget.errorText,
+                              errorText: resolvedError,
+                              errorMaxLines: 3,
                             ),
                             onSubmitted: (_) => _submit(),
                           ),
@@ -267,6 +278,20 @@ class _AuthScreenState extends State<AuthScreen> {
                                   )
                                 : Text(s['auth_continue']!),
                           ),
+                          if (widget.onEditApiCredentials != null &&
+                              (widget.state == AuthState.waitPhone ||
+                                  widget.state == AuthState.starting)) ...[
+                            const SizedBox(height: 8),
+                            TextButton.icon(
+                              key: const ValueKey<String>('auth-edit-api-btn'),
+                              icon: const Icon(Icons.tune_rounded, size: 16),
+                              label: Text(
+                                s['auth_edit_api_credentials'] ??
+                                    'Edit API ID / API Hash',
+                              ),
+                              onPressed: _busy ? null : widget.onEditApiCredentials,
+                            ),
+                          ],
                           if (widget.onCancelAddAccount != null) ...[
                             const SizedBox(height: 8),
                             TextButton.icon(

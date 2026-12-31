@@ -57,6 +57,13 @@ val requestedTargetAbis: List<String>? = if (!splitPerAbi && !disableAbiFilterin
     null
 }
 
+val appIdSuffix = (System.getenv("TELEVAULT_APP_ID_SUFFIX")
+    ?: project.findProperty("appIdSuffix")?.toString()
+    ?: "").trim()
+val appLabel = (System.getenv("TELEVAULT_APP_LABEL")
+    ?: project.findProperty("appLabel")?.toString()
+    ?: "Televault").trim()
+
 android {
     namespace = "com.televault.televault"
     compileSdk = flutter.compileSdkVersion
@@ -72,7 +79,8 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.televault.televault"
+        applicationId = "com.televault.televault$appIdSuffix"
+        manifestPlaceholders["appLabel"] = appLabel
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

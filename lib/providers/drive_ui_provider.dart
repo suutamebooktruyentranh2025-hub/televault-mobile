@@ -65,6 +65,15 @@ class DriveUiProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  void selectAll(Iterable<int> messageIds) {
+    final list = messageIds.toList(growable: false);
+    selectedMessageIds
+      ..clear()
+      ..addAll(list);
+    lastSelectedMessageId = list.isEmpty ? null : list.last;
+    notifyListeners();
+  }
+
   void _resetSelection() {
     selectedMessageIds.clear();
     lastSelectedMessageId = null;
@@ -188,6 +197,12 @@ class DriveUiProvider extends ChangeNotifier {
       sortField = field;
       sortDirection = SortDirection.ascending;
     }
+    notifyListeners();
+  }
+
+  void setSortDirection(SortDirection direction) {
+    if (sortDirection == direction) return;
+    sortDirection = direction;
     notifyListeners();
   }
 

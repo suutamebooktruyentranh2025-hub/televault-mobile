@@ -90,6 +90,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   StreamSubscription<void>? _queueSub;
   bool _wakelockActive = false;
   bool _updateDialogScheduled = false;
+  bool _tvencUnlocked = false;
   int _switchGeneration = 0;
 
   @override
@@ -130,6 +131,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       accountKeyScope: '${session.primaryVaultChatId ?? 0}',
       defaultPolicy: TvencAutoLockPolicy.after5Min,
     );
+    _tvencKeyService.sessionRevision.addListener(_refreshTvencLockState);
+    unawaited(_refreshTvencLockState());
     _offlineThumbService = OfflineThumbnailService(
       thumbRootDir: p.join(
         session.boot.auth.databaseDirectory,
@@ -202,12 +205,54 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _refreshTvencLockState() async {
+    bool unlocked = false;
+    try {
+      unlocked = await _tvencKeyService.isUnlocked();
+    } catch (_) {
+      unlocked = false;
+    }
+    if (!mounted || unlocked == _tvencUnlocked) return;
+    setState(() => _tvencUnlocked = unlocked);
+  }
+
+  Future<void> _toggleVaultLock() async {
+    final s = context.read<AppSettingsProvider>().labels;
+    if (_tvencUnlocked) {
+      await _tvencKeyService.lockDevice();
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text(s['tvenc_settings_locked_snack']!),
+        ),
+      );
+      return;
+    }
+    final session = context.read<SessionProvider>();
+    final chatId =
+        session.activeVaultChatId ?? session.primaryVaultChatId ?? 0;
+    final ok = await ensureVaultPassphraseConfigured(
+      context,
+      keyService: _tvencKeyService,
+      primaryChatId: chatId,
+    );
+    if (!mounted || !ok) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text(s['tvenc_vault_unlocked_snack']!),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _channelSub?.cancel();
     _shareSub?.cancel();
     _queueSub?.cancel();
+    _tvencKeyService.sessionRevision.removeListener(_refreshTvencLockState);
     _sharedVaultProvider.dispose();
     _coverCacheService.dispose();
     _offlineService.dispose();
@@ -559,7 +604,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     try {
       final targetVault = await _activeUploadVault();
       if (targetVault == null || !mounted) return;
-      final picked = await pickFiles(_activeUploadFolder);
+      final picked = await _tvencKeyService.runWithoutAutoLock(
+        () => pickFiles(_activeUploadFolder),
+      );
       await _enqueueUploads(picked, targetVault: targetVault);
     } on PlatformException catch (e) {
       if (!mounted) return;
@@ -574,7 +621,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     try {
       final targetVault = await _activeUploadVault();
       if (targetVault == null || !mounted) return;
-      final picked = await pickDirectory(_activeUploadFolder);
+      final picked = await _tvencKeyService.runWithoutAutoLock(
+        () => pickDirectory(_activeUploadFolder),
+      );
       await _enqueueUploads(picked, targetVault: targetVault);
     } on PlatformException catch (e) {
       if (!mounted) return;
@@ -1292,47 +1341,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  /// Click file — kiểm tra bản offline trước; ảnh/text mở preview trực tiếp;
-  /// loại khác chỉ mở nếu đã cache.
-  Future<void> _openFile(VaultEntry e) async {
-    final session = context.read<SessionProvider>();
-    final activeChatId = session.activeVaultChatId;
-    if (activeChatId != null) {
-      final offlinePath = await _offlineService.resolveExistingOfflinePath(
-        activeChatId,
-        e.messageId,
-      );
-      if (offlinePath != null && mounted) {
-        _navigateToViewer(
-          chatId: activeChatId,
-          entry: e,
-          localPath: offlinePath,
-          progressDb: session.accountDb,
-        );
-        return;
-      }
-    }
-    if (isDirectPreviewable(e.name)) {
-      await _previewFile(e);
-      return;
-    }
-    final vault = session.vault!;
-    final localPath = e.localPath ?? await vault.readLocalPath(e.messageId);
-    if (localPath != null && File(localPath).existsSync()) {
-      await _pushPreview(
-        e,
-        localPath,
-        entryDb: session.activeVaultDb,
-        chatId: activeChatId,
-      );
-      return;
-    }
-    if (!mounted) return;
-    final settings = context.read<AppSettingsProvider>();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(settings.t('file_not_cached'))),
-    );
-  }
+  /// Click file — kiểm tra bản offline/cache trước; nếu chưa có sẽ tự động
+  /// tải về cache và mở qua luồng «Xem trước».
+  Future<void> _openFile(VaultEntry e) => _previewFile(e);
 
   /// Menu «Xem trước» — tải về cache rồi mở preview.
   Future<void> _previewFile(VaultEntry e) {
@@ -1551,6 +1562,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               onCreateFolderInCurrent: _createFolderInCurrent,
               onUploadFiles: _uploadFiles,
               onUploadFolder: _uploadFolder,
+              vaultUnlocked: _tvencUnlocked,
+              onToggleVaultLock: !isTrashOrInTrash(vp.currentFolder)
+                  ? () => unawaited(_toggleVaultLock())
+                  : null,
             ),
           DriveSection.tags => const TagsScreen(showHeader: false),
           DriveSection.sharedVaults => SharedVaultScreen(
@@ -1847,69 +1862,81 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                     Expanded(
                       child: Stack(
                         children: [
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              StreamBuilder<CoverPrefetchProgress>(
-                                stream: _coverCacheService.prefetchProgress.stream,
-                                initialData: _coverCacheService.currentPrefetch,
-                                builder: (ctx, snap) {
-                                  final progress = snap.data;
-                                  final running = progress?.running == true;
-                                  void openTransfers() {
-                                    _driveUi.clearSearch();
-                                    _driveUi.clearSelection();
-                                    _driveUi.setSection(DriveSection.transfers);
-                                  }
+                          SafeArea(
+                            bottom: false,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                StreamBuilder<CoverPrefetchProgress>(
+                                  stream: _coverCacheService.prefetchProgress.stream,
+                                  initialData: _coverCacheService.currentPrefetch,
+                                  builder: (ctx, snap) {
+                                    final progress = snap.data;
+                                    final running = progress?.running == true;
+                                    void openTransfers() {
+                                      _driveUi.clearSearch();
+                                      _driveUi.clearSelection();
+                                      _driveUi.setSection(DriveSection.transfers);
+                                    }
 
-                                  return Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                                    children: [
-                                      DriveTopBar(
-                                        onCloseSearch: _closeSearch,
-                                        ownedVaults: ownedVaults,
-                                        onSelectOwnedVault: _switchOwnedVault,
-                                        showCompactMenuButton: compact,
-                                        onCompactMenuPressed: () => showVaultMenuSheet(
-                                          ctx,
-                                          onOpenTransfers: openTransfers,
+                                    final hideTopBarForMobileSelection = compact &&
+                                        ui.section == DriveSection.vault &&
+                                        !ui.isSearching &&
+                                        ui.selectedMessageIds.isNotEmpty &&
+                                        vp.listing.files.any(
+                                          (e) => ui.isSelected(e.messageId),
+                                        );
+
+                                    return Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                                      children: [
+                                        if (!hideTopBarForMobileSelection)
+                                          DriveTopBar(
+                                          onCloseSearch: _closeSearch,
                                           ownedVaults: ownedVaults,
-                                          activeOwnedVaultId: session.activeVaultChatId,
                                           onSelectOwnedVault: _switchOwnedVault,
-                                          onCreateOwnedVault: _createOwnedVault,
+                                          showCompactMenuButton: compact,
+                                          onCompactMenuPressed: () => showVaultMenuSheet(
+                                            ctx,
+                                            onOpenTransfers: openTransfers,
+                                            ownedVaults: ownedVaults,
+                                            activeOwnedVaultId: session.activeVaultChatId,
+                                            onSelectOwnedVault: _switchOwnedVault,
+                                            onCreateOwnedVault: _createOwnedVault,
+                                          ),
+                                          showMenuButton: !compact && !wide,
+                                          onMenuPressed: () =>
+                                              Scaffold.of(ctx).openDrawer(),
+                                          onRescanPressed: () =>
+                                              showVaultRescanDialog(
+                                            ctx,
+                                            _vaultProvider,
+                                          ),
+                                          onPrefetchCoversPressed: _handlePrefetchCovers,
+                                          prefetchCoversRunning: running,
+                                          onNewActionPressed: showNewAction
+                                              ? _showNewActionSheet
+                                              : null,
                                         ),
-                                        showMenuButton: !compact && !wide,
-                                        onMenuPressed: () =>
-                                            Scaffold.of(ctx).openDrawer(),
-                                        onRescanPressed: () =>
-                                            showVaultRescanDialog(
-                                          ctx,
-                                          _vaultProvider,
+                                        if (_activeTabId(ui, vp) == AppTabSettings.tabVault)
+                                          VaultTransferProgressBar(
+                                            queue: queue,
+                                            onOpen: openTransfers,
+                                          ),
+                                        CoverPrefetchProgressBar(
+                                          progress: progress,
+                                          onCancel: _coverCacheService.cancelPrefetch,
                                         ),
-                                        onPrefetchCoversPressed: _handlePrefetchCovers,
-                                        prefetchCoversRunning: running,
-                                        onNewActionPressed: showNewAction
-                                            ? _showNewActionSheet
-                                            : null,
-                                      ),
-                                      if (_activeTabId(ui, vp) == AppTabSettings.tabVault)
-                                        VaultTransferProgressBar(
-                                          queue: queue,
-                                          onOpen: openTransfers,
-                                        ),
-                                      CoverPrefetchProgressBar(
-                                        progress: progress,
-                                        onCancel: _coverCacheService.cancelPrefetch,
-                                      ),
-                                    ],
-                                  );
-                                },
-                              ),
-                              if (updater != null && updater.shouldShowBanner)
-                                AppUpdateBannerStrip(updater: updater),
-                              Expanded(child: _mainContent()),
-                            ],
+                                      ],
+                                    );
+                                  },
+                                ),
+                                if (updater != null && updater.shouldShowBanner)
+                                  AppUpdateBannerStrip(updater: updater),
+                                Expanded(child: _mainContent()),
+                              ],
+                            ),
                           ),
                           if (!compact)
                             const Positioned(

@@ -2,13 +2,59 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:televault/app_bootstrap.dart';
 import 'package:televault/providers/session_provider.dart';
+import 'package:televault/services/account_manager.dart';
 import 'package:televault/services/app_secure_storage.dart';
+import 'package:televault/services/index_db.dart';
 import 'package:televault/services/telegram/auth_service.dart';
 import 'package:televault/services/telegram/td_client.dart';
 import 'package:televault/services/telegram/telegram_api_credentials_store.dart';
 import 'package:televault/services/transfer_service.dart';
+
+class _FakeTdClient implements TdClient {
+  _FakeTdClient(this._handler);
+
+  final Future<Map<String, dynamic>> Function(Map<String, dynamic> req) _handler;
+  final _updates = StreamController<Map<String, dynamic>>.broadcast();
+
+  @override
+  Stream<Map<String, dynamic>> get updates => _updates.stream;
+
+  @override
+  Future<Map<String, dynamic>> send(Map<String, dynamic> request) =>
+      _handler(request);
+
+  @override
+  Future<void> close() async {
+    await _updates.close();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeAuthService implements AuthService {
+  _FakeAuthService(this._initial);
+
+  final AuthState _initial;
+  final _states = StreamController<AuthState>.broadcast();
+
+  @override
+  AuthState get current => _initial;
+
+  @override
+  Stream<AuthState> get states => _states.stream;
+
+  @override
+  Future<void> dispose() async {
+    await _states.close();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 void main() {
   late Directory tempDir;
@@ -260,6 +306,83 @@ void main() {
     expect(sp.bootError, isNull);
     expect(sp.bootErrorIsEncryptionKey, isFalse);
     expect(sp.authNoticeKey, isNull);
+    sp.dispose();
+  });
+
+  test('editTelegramApiCredentials pre-fills stored creds, clears errors, and returns to setup', () async {
+    await store.save(apiId: 123456, apiHash: '0123456789abcdef0123456789abcdef');
+    final sp = SessionProvider(credentialsStore: store);
+    sp.phase = SessionPhase.auth;
+    sp.authError = 'auth_api_invalid_hint';
+    sp.bootError = 'some boot error';
+    sp.telegramApiError = 'stale';
+
+    expect(sp.canEditTelegramApiCredentials, isTrue);
+    await sp.editTelegramApiCredentials();
+
+    expect(sp.phase, SessionPhase.telegramApiSetup);
+    expect(sp.draftApiId, 123456);
+    expect(sp.draftApiHash, '0123456789abcdef0123456789abcdef');
+    expect(sp.authError, isNull);
+    expect(sp.bootError, isNull);
+    expect(sp.telegramApiError, isNull);
+    sp.dispose();
+  });
+
+  test('retrySync resumes from sync failure while keeping authState ready', () async {
+    sqfliteFfiInit();
+    await store.save(apiId: 123, apiHash: 'hash');
+    var failHistory = true;
+    final db = await IndexDb.open(databaseFactoryFfi, '${tempDir.path}/sync_retry.db');
+    await db.setVaultChatId(-100);
+    final fakeTd = _FakeTdClient((req) async {
+      switch (req['@type']) {
+        case 'getChat':
+          return {
+            'id': -100,
+            'title': 'My Vault',
+            'type': {
+              '@type': 'chatTypeSupergroup',
+              'is_channel': true,
+              'supergroup_id': 1,
+            },
+          };
+        case 'getSupergroup':
+          return {'status': {'@type': 'chatMemberStatusCreator'}};
+        case 'getSupergroupFullInfo':
+          return {'description': '#televault-v1'};
+        case 'getChatHistory':
+          if (failHistory) throw TimeoutException('TDLib request timeout');
+          return {'messages': []};
+        case 'getMe':
+          return {'first_name': 'Alice'};
+        default:
+          return {'@type': 'ok'};
+      }
+    });
+    final fakeAuth = _FakeAuthService(AuthState.ready);
+    final sp = SessionProvider(
+      credentialsStore: store,
+      bootstrapper: ({required int apiId, required String apiHash}) async =>
+          Bootstrap(
+            fakeTd,
+            fakeAuth,
+            db,
+            AccountManager(tempDir.path),
+            databaseFactoryFfi,
+          ),
+    );
+
+    await sp.start();
+    // Wait for initial sync attempt triggered by AuthState.ready to fail
+    expect(sp.authState, AuthState.ready);
+    expect(sp.syncError, contains('TimeoutException'));
+    expect(sp.phase, SessionPhase.auth);
+
+    failHistory = false;
+    await sp.retrySync();
+    expect(sp.syncError, isNull);
+    expect(sp.phase, SessionPhase.ready);
     sp.dispose();
   });
 }

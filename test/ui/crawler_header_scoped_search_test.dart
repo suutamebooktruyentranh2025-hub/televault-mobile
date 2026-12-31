@@ -28,6 +28,7 @@ import 'package:televault/widgets/app_ui_components.dart';
 import 'package:televault/widgets/drive_breadcrumb.dart';
 import 'package:televault/widgets/drive_sidebar.dart';
 import 'package:televault/widgets/drive_top_bar.dart';
+import 'package:televault/widgets/mobile_selection_bar.dart';
 import 'package:televault/widgets/vault_browser_views.dart';
 import 'package:televault/widgets/vault_rescan_dialog.dart';
 
@@ -415,6 +416,11 @@ void main() {
       if (h.tempDir.existsSync()) h.tempDir.deleteSync(recursive: true);
     });
 
+    await tester.runAsync(
+      () => h.db.setVisibleTabIds(['vault', 'tags', 'trash', 'settings']),
+    );
+    h.settings.visibleTabIds = ['vault', 'tags', 'trash', 'settings'];
+
     await tester.pumpWidget(
       MultiProvider(
         providers: [
@@ -777,6 +783,11 @@ void main() {
       if (h.tempDir.existsSync()) h.tempDir.deleteSync(recursive: true);
     });
 
+    await tester.runAsync(
+      () => h.db.setVisibleTabIds(['vault', 'tags', 'trash', 'settings']),
+    );
+    h.settings.visibleTabIds = ['vault', 'tags', 'trash', 'settings'];
+
     await tester.pumpWidget(
       MultiProvider(
         providers: [
@@ -968,4 +979,143 @@ void main() {
       expect(tester.takeException(), isNull);
     }
   });
+
+  testWidgets(
+    'tapping uncached non-direct-previewable file automatically starts Preview flow instead of file_not_cached SnackBar',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final h = await tester.runAsync(_createHarness);
+      if (h == null) fail('harness failed');
+      addTearDown(() async {
+        h.session.dispose();
+        await h.td.close();
+        await h.db.close();
+        await deleteTestDb(h.dbPath);
+        if (h.tempDir.existsSync()) h.tempDir.deleteSync(recursive: true);
+      });
+
+      await tester.runAsync(() => h.db.upsert(VaultEntry(
+            messageId: 777,
+            path: '/sample.mp3',
+            size: 1024,
+            sha256: 'sha777',
+            mtime: DateTime.utc(2026, 6, 1),
+          )));
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: h.settings),
+            ChangeNotifierProvider<SessionProvider>.value(value: h.session),
+          ],
+          child: MaterialApp(
+            theme: CrawlerTheme.light(),
+            home: const HomeShell(),
+          ),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 40)),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('sample.mp3'));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 60)),
+      );
+      await tester.pump();
+
+      expect(find.text(h.settings.t('file_not_cached')), findsNothing);
+      expect(h.session.queue.tasks, isNotEmpty);
+      expect(h.session.queue.tasks.first.label, 'sample.mp3');
+      for (final t in List.of(h.session.queue.tasks)) {
+        h.session.queue.cancel(t.id);
+      }
+      await tester.pump(const Duration(seconds: 3));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'VaultTransferProgressBar stays below status bar with no double gap during mobile multi-select',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final h = await tester.runAsync(_createHarness);
+      if (h == null) fail('harness failed');
+      addTearDown(() async {
+        h.session.dispose();
+        await h.td.close();
+        await h.db.close();
+        await deleteTestDb(h.dbPath);
+        if (h.tempDir.existsSync()) h.tempDir.deleteSync(recursive: true);
+      });
+
+      await tester.runAsync(() => h.db.upsert(VaultEntry(
+            messageId: 888,
+            path: '/movie.mp4',
+            size: 2048,
+            sha256: 'sha888',
+            mtime: DateTime.utc(2026, 6, 1),
+          )));
+
+      final gate = Completer<void>();
+      h.session.queue.add(TransferTask(
+        id: 'dl-888',
+        kind: TransferKind.download,
+        label: 'movie.mp4',
+        totalBytes: 2048,
+        run: (_) => gate.future,
+      ));
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: h.settings),
+            ChangeNotifierProvider<SessionProvider>.value(value: h.session),
+          ],
+          child: MaterialApp(
+            theme: CrawlerTheme.light(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                padding: const EdgeInsets.only(top: 44),
+              ),
+              child: child!,
+            ),
+            home: const HomeShell(),
+          ),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 40)),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.longPress(find.text('movie.mp4'));
+      await tester.pumpAndSettle();
+
+      final transferBar = find.byKey(const ValueKey('vault-transfer-progress'));
+      final selectionBar = find.byType(MobileSelectionBar);
+      expect(transferBar, findsOneWidget);
+      expect(selectionBar, findsOneWidget);
+
+      expect(
+        tester.getTopLeft(transferBar).dy,
+        greaterThanOrEqualTo(44),
+      );
+      expect(
+        tester.getTopLeft(selectionBar).dy,
+        closeTo(tester.getBottomLeft(transferBar).dy, 0.5),
+      );
+
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

@@ -78,6 +78,7 @@ class OfflineThumbnailService extends ChangeNotifier {
 
   final Map<String, Uint8List> _ramPlain = <String, Uint8List>{};
   final Map<String, Uint8List> _ramEncrypted = <String, Uint8List>{};
+  final Set<String> _retriedBlackKeys = <String>{};
   final _inFlight =
       <String, ({bool playback, int? revision, Future<Uint8List?> result})>{};
   Future<void> _serialQueue = Future<void>.value();
@@ -151,6 +152,21 @@ class OfflineThumbnailService extends ChangeNotifier {
     return _ramPlain[key];
   }
 
+  /// Synchronously returns cached thumbnail bytes for a vault entry when
+  /// available and allowed under the current lock state.
+  Uint8List? getCachedBytesForEntry({
+    required int chatId,
+    required int messageId,
+    required bool isEncrypted,
+  }) {
+    final key = _keyOf(chatId, messageId);
+    if (isEncrypted) {
+      if (!_isVaultUnlocked) return null;
+      return _ramEncrypted[key];
+    }
+    return _ramPlain[key];
+  }
+
   Future<Uint8List?> requestThumbnail(OfflineFileRecord file) {
     if (file.kind != ViewerKind.video && file.kind != ViewerKind.comic) {
       return Future.value(null);
@@ -160,6 +176,27 @@ class OfflineThumbnailService extends ChangeNotifier {
       source: File(file.offlinePath),
       isEncrypted: file.isEncrypted,
       isComic: file.kind == ViewerKind.comic,
+    );
+  }
+
+  /// Requests a privacy-safe thumbnail for a locally cached vault entry.
+  ///
+  /// Never generates or decrypts encrypted thumbnails while locked.
+  Future<Uint8List?> requestEntryThumbnail({
+    required int chatId,
+    required int messageId,
+    required String localPath,
+    required bool isEncrypted,
+    bool isComic = false,
+  }) {
+    if (isEncrypted && !_isVaultUnlocked) {
+      return Future.value(null);
+    }
+    return _enqueue(
+      key: _keyOf(chatId, messageId),
+      source: File(localPath),
+      isEncrypted: isEncrypted,
+      isComic: isComic,
     );
   }
 
@@ -253,6 +290,56 @@ class OfflineThumbnailService extends ChangeNotifier {
     }
   }
 
+  /// Returns `true` when an opaque image is overwhelmingly black (e.g. a
+  /// video fade-in / frame-0 thumbnail), ignoring fully transparent pixels.
+  static Future<bool> isMostlyBlackImage(Uint8List bytes) async {
+    if (bytes.isEmpty) return false;
+    ui.Codec? codec;
+    try {
+      codec = await ui.instantiateImageCodec(
+        bytes,
+        targetWidth: 16,
+        targetHeight: 16,
+      );
+      final frame = await codec.getNextFrame();
+      final image = frame.image;
+      try {
+        final data = await image.toByteData(
+          format: ui.ImageByteFormat.rawRgba,
+        );
+        if (data == null || data.lengthInBytes < 4) return false;
+        final rgba = data.buffer.asUint8List(
+          data.offsetInBytes,
+          data.lengthInBytes,
+        );
+        var opaqueCount = 0;
+        var lumaSum = 0.0;
+        var brightCount = 0;
+        for (var i = 0; i + 3 < rgba.length; i += 4) {
+          final a = rgba[i + 3];
+          if (a == 0) continue;
+          final r = rgba[i];
+          final g = rgba[i + 1];
+          final b = rgba[i + 2];
+          final luma = 0.299 * r + 0.587 * g + 0.114 * b;
+          opaqueCount++;
+          lumaSum += luma;
+          if (luma > 24.0) brightCount++;
+        }
+        if (opaqueCount == 0) return false;
+        final meanLuma = lumaSum / opaqueCount;
+        final brightRatio = brightCount / opaqueCount;
+        return meanLuma < 16.0 && brightRatio < 0.05;
+      } finally {
+        image.dispose();
+      }
+    } catch (_) {
+      return false;
+    } finally {
+      codec?.dispose();
+    }
+  }
+
   Future<Uint8List?> _loadOrGenerateEncryptedVideo(
     File offlineFile,
     String key,
@@ -292,7 +379,12 @@ class OfflineThumbnailService extends ChangeNotifier {
         final encryptedBytes = await thumbFile.readAsBytes();
         final plain = await _decryptThumb(encryptedBytes, thumbKey);
         if (plain != null) {
-          if (await _isImage(plain) &&
+          final valid = await _isImage(plain);
+          final staleBlack = valid &&
+              await isMostlyBlackImage(plain) &&
+              _retriedBlackKeys.add(key);
+          if (valid &&
+              !staleBlack &&
               await _keyService.isUnlocked() &&
               !sessionChanged()) {
             _ramEncrypted[key] = plain;
@@ -346,7 +438,10 @@ class OfflineThumbnailService extends ChangeNotifier {
     final thumbFile = File(p.join(_thumbRootDir, '$key.jpg'));
     if (thumbFile.existsSync()) {
       final bytes = await thumbFile.readAsBytes();
-      if (await _isImage(bytes) && !_disposed) {
+      final valid = await _isImage(bytes);
+      final staleBlack =
+          valid && await isMostlyBlackImage(bytes) && _retriedBlackKeys.add(key);
+      if (valid && !staleBlack && !_disposed) {
         _ramPlain[key] = bytes;
         notifyListeners();
         return bytes;
@@ -550,6 +645,15 @@ class OfflineThumbnailService extends ChangeNotifier {
             .firstWhere((pos) => pos > Duration.zero)
             .timeout(const Duration(seconds: 3));
       } catch (_) {}
+
+      final duration = player.state.duration;
+      if (duration > const Duration(seconds: 2)) {
+        final targetMs = (duration.inMilliseconds ~/ 6).clamp(1000, 5000);
+        try {
+          await player.seek(Duration(milliseconds: targetMs));
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        } catch (_) {}
+      }
 
       Uint8List? shot;
       for (var attempt = 0; attempt < 3; attempt++) {
