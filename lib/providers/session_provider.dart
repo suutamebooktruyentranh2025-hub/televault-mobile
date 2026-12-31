@@ -6,6 +6,8 @@ import '../app_bootstrap.dart';
 import '../services/account_manager.dart';
 import '../services/index_db.dart';
 import '../services/telegram/auth_service.dart' as tg;
+import '../services/telegram/bot_pool_store.dart';
+import '../services/telegram/bot_upload_pool.dart';
 import '../services/telegram/channel_service.dart';
 import '../services/telegram/td_client.dart';
 import '../services/telegram/telegram_api_credentials_store.dart';
@@ -52,7 +54,10 @@ class SessionProvider extends ChangeNotifier {
   int? _primaryVaultChatId;
   String _primaryVaultTitle = 'TeleVault Storage';
   IndexDb? _activeVaultDb;
-  final queue = TransferQueue();
+  BotPoolStore? botPoolStore;
+  BotUploadPool? botUploadPool;
+  ({int apiId, String apiHash})? _activeApiCredentials;
+  final queue = TransferQueue(independentDirections: true);
   final void Function(IndexDb db)? onSettingsReady;
 
   IndexDb get accountDb => boot.db;
@@ -60,6 +65,65 @@ class SessionProvider extends ChangeNotifier {
   int? get primaryVaultChatId => _primaryVaultChatId;
   String get primaryVaultTitle => _primaryVaultTitle;
   int? get activeVaultChatId => vault?.chatId;
+
+  BotPoolSnapshot get botPoolSnapshot =>
+      botUploadPool?.getSnapshot() ?? BotPoolSnapshot.empty;
+
+  int get enabledUploadBotCount => botPoolSnapshot.enabledBotCount;
+
+  Future<void> setBotPoolEnabled(bool enabled) async {
+    final store = botPoolStore;
+    if (store == null) return;
+    store.setEnabled(enabled);
+    _safeNotify();
+    await botUploadPool?.syncClients();
+    _safeNotify();
+  }
+
+  Future<PublicUploadBot> addUploadBot({
+    required String token,
+    String name = '',
+  }) async {
+    final store = botPoolStore;
+    if (store == null) throw StateError('Bot pool not initialized');
+    final wasEmpty = store.getPublicBots().isEmpty;
+    final bot = store.addBot(token: token, name: name);
+    if (wasEmpty && !store.isEnabled) {
+      store.setEnabled(true);
+    }
+    _safeNotify();
+    if (store.isEnabled) {
+      unawaited(botUploadPool?.syncClients());
+    }
+    return bot;
+  }
+
+  Future<void> removeUploadBot(String botId) async {
+    final store = botPoolStore;
+    if (store == null) return;
+    store.removeBot(botId);
+    await botUploadPool?.stopWorker(botId);
+    _safeNotify();
+  }
+
+  Future<void> toggleUploadBot(String botId, bool enabled) async {
+    final store = botPoolStore;
+    if (store == null) return;
+    store.toggleBot(botId, enabled);
+    _safeNotify();
+    await botUploadPool?.syncClients();
+    _safeNotify();
+  }
+
+  Future<BotTestResult> testUploadBot(String botId, {int? chatId}) async {
+    final pool = botUploadPool;
+    if (pool == null) {
+      return const BotTestResult(ok: false, error: 'Bot pool not initialized');
+    }
+    final result = await pool.testBot(botId, chatId: chatId ?? activeVaultChatId);
+    _safeNotify();
+    return result;
+  }
 
   final TelegramApiCredentialsStore _credentialsStore;
   final SessionBootstrapper _bootstrapper;
@@ -261,6 +325,11 @@ class SessionProvider extends ChangeNotifier {
     syncError = null;
 
     if (closeBootstrap && _bootInitialized) {
+      final pool = botUploadPool;
+      botUploadPool = null;
+      botPoolStore = null;
+      _activeApiCredentials = null;
+      await pool?.dispose();
       final prevBoot = boot;
       _bootInitialized = false;
       await _authSub?.cancel();
@@ -295,6 +364,20 @@ class SessionProvider extends ChangeNotifier {
     }
     boot = freshBoot;
     _bootInitialized = true;
+    _activeApiCredentials = (apiId: apiId, apiHash: apiHash);
+    final rootDir = freshBoot.accountManager.userDataPath;
+    if (rootDir.isNotEmpty) {
+      botPoolStore = BotPoolStore(rootDir);
+      botUploadPool = BotUploadPool(
+        store: botPoolStore!,
+        rootDataDir: rootDir,
+        getApiCredentials: () => _activeApiCredentials,
+        legacyTdApi: freshBoot.legacyTdApi,
+        createClient: ({required botId, required tdDir, required filesDir}) =>
+            freshBoot.td.createSubClient(),
+        onChange: _safeNotify,
+      );
+    }
     if (freshBoot.recoveredFromEncryptionKeyMismatch) {
       authNoticeKey = 'tdlib_session_recovered_notice';
     }
@@ -370,7 +453,11 @@ class SessionProvider extends ChangeNotifier {
         queue: queue,
         chatId: chatId,
         legacyTdApi: boot.legacyTdApi,
+        botUploadPool: botUploadPool,
       );
+      if (botPoolStore?.isEnabled == true) {
+        unawaited(botUploadPool?.syncClients());
+      }
       _primaryChannel = ch;
       _primaryVault = vault;
       _primaryVaultChatId = chatId;

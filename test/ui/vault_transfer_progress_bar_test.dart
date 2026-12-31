@@ -141,4 +141,98 @@ void main() {
     expect(find.byType(VaultTransferProgressBar), findsOneWidget);
     expect(tester.getSize(find.byType(VaultTransferProgressBar)).height, 0);
   });
+
+  testWidgets('shows active bot badge for single and multiple bot uploads', (
+    tester,
+  ) async {
+    final g1 = Completer<void>();
+    final g2 = Completer<void>();
+    final u1 = TransferTask(
+      id: 'up1',
+      kind: TransferKind.upload,
+      label: 'a.mp4',
+      totalBytes: 100,
+      run: (_) => g1.future,
+    )
+      ..uploaderType = 'bot'
+      ..uploaderLabel = '@bot_alpha';
+
+    final f1 = queue.add(u1);
+    await mount(tester);
+    expect(find.text('@bot_alpha'), findsOneWidget);
+    expect(find.byIcon(Icons.smart_toy_outlined), findsOneWidget);
+
+    final u2 = TransferTask(
+      id: 'up2',
+      kind: TransferKind.upload,
+      label: 'b.mp4',
+      totalBytes: 100,
+      run: (_) => g2.future,
+    )
+      ..uploaderType = 'bot'
+      ..uploaderLabel = '@bot_beta';
+    final f2 = queue.add(u2);
+    await tester.pumpAndSettle();
+    expect(find.text('@bot_alpha +1'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    g1.complete();
+    g2.complete();
+    await Future.wait([f1, f2]);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('does not show bot icon pill for main account upload', (
+    tester,
+  ) async {
+    final gate = Completer<void>();
+    final u = TransferTask(
+      id: 'up-main',
+      kind: TransferKind.upload,
+      label: 'c.mp4',
+      totalBytes: 100,
+      run: (_) => gate.future,
+    )..uploaderType = 'account';
+    final fut = queue.add(u);
+    await mount(tester);
+    expect(find.byIcon(Icons.smart_toy_outlined), findsNothing);
+    gate.complete();
+    await fut;
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('does not overflow at 320px when upload and download run together', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final gate = Completer<void>();
+    final up = TransferTask(
+      id: 'up-narrow',
+      kind: TransferKind.upload,
+      label: 'a.mp4',
+      totalBytes: 100,
+      run: (_) => gate.future,
+    )
+      ..uploaderType = 'bot'
+      ..uploaderLabel = '@very_long_bot_username';
+    final dl = TransferTask(
+      id: 'dl-narrow',
+      kind: TransferKind.download,
+      label: 'b.mp4',
+      totalBytes: 100,
+      run: (_) => gate.future,
+    );
+    final f1 = queue.add(up);
+    final f2 = queue.add(dl);
+    await mount(tester);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    gate.complete();
+    await Future.wait([f1, f2]);
+    await tester.pumpAndSettle();
+  });
 }

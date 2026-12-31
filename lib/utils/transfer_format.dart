@@ -21,3 +21,16 @@ String formatTransferEta(Duration? eta) {
   if (m > 0) return '${m}m ${s}s';
   return '${s}s';
 }
+
+String formatTransferBytes(int bytes) {
+  if (bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  var v = bytes.toDouble();
+  var i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  final digits = v >= 100 || i == 0 ? 0 : v >= 10 ? 1 : 2;
+  return '${v.toStringAsFixed(digits)} ${units[i]}';
+}

@@ -222,7 +222,11 @@ void main() {
               });
             });
 
-            return {...msg, 'id': tempId};
+            return {
+              ...msg,
+              'id': tempId,
+              'sending_state': {'@type': 'messageSendingStatePending'},
+            };
           case 'getMessage':
             final id = req['message_id'] as int;
             return Map<String, dynamic>.from(storedMessages[id]!);
@@ -369,7 +373,11 @@ void main() {
                 'message': msg,
               });
             });
-            return {...msg, 'id': tempId};
+            return {
+              ...msg,
+              'id': tempId,
+              'sending_state': {'@type': 'messageSendingStatePending'},
+            };
           case 'getMessage':
             final id = req['message_id'] as int;
             return Map<String, dynamic>.from(storedMessages[id]!);
@@ -484,7 +492,11 @@ void main() {
               });
             });
 
-            return {...msg, 'id': tempId};
+            return {
+              ...msg,
+              'id': tempId,
+              'sending_state': {'@type': 'messageSendingStatePending'},
+            };
           case 'getMessage':
             final id = req['message_id'] as int;
             return Map<String, dynamic>.from(storedMessages[id]!);

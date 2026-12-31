@@ -75,9 +75,11 @@ Future<List<(String local, String dest)>> pickFiles(String destFolder) async {
 Future<List<(String local, String dest)>> pickDirectory(String destFolder) async {
   final dir = await FilePicker.getDirectoryPath();
   if (dir == null) return [];
-  final files = Directory(dir)
-      .listSync(recursive: true, followLinks: false)
-      .whereType<File>();
+  final files = await Directory(dir)
+      .list(recursive: true, followLinks: false)
+      .where((e) => e is File)
+      .cast<File>()
+      .toList();
   final out = <(String, String)>[];
   for (final f in files) {
     final staged = await stageLocalFile(f.path);

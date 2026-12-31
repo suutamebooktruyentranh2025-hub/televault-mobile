@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'helpers/test_db.dart';
@@ -9,6 +10,8 @@ import 'package:televault/models/vault_entry.dart';
 import 'package:televault/services/cover_cache_service.dart';
 import 'package:televault/services/file_export.dart';
 import 'package:televault/services/index_db.dart';
+import 'package:televault/services/telegram/bot_pool_store.dart';
+import 'package:televault/services/telegram/bot_upload_pool.dart';
 import 'package:televault/services/telegram/channel_service.dart';
 import 'package:televault/services/transfer_service.dart';
 import 'package:televault/services/vault_service.dart';
@@ -714,5 +717,393 @@ void main() {
     await done;
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(await db.transfersPending(), isEmpty);
+  });
+
+  test('enqueueUpload completes immediately when sendMessage returns already-sent message', () async {
+    final dir = await Directory.systemTemp.createTemp('upload_already_sent');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = await File('${dir.path}/test.bin').writeAsBytes([1, 2, 3]);
+    td.responses['sendMessage'] = [
+      {'id': 44, 'chat_id': -100},
+    ];
+    final (task, done) = vault.enqueueUpload(file, '/test.bin');
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.done);
+    expect((await db.getAll()).single.messageId, 44);
+  });
+
+  test('enqueueUpload captures updateMessageSendSucceeded emitted synchronously during sendMessage', () async {
+    final dir = await Directory.systemTemp.createTemp('upload_sync_event');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = await File('${dir.path}/test.bin').writeAsBytes([1, 2, 3]);
+    td.onSend = (req) async {
+      if (req['@type'] == 'sendMessage') {
+        td.updateCtrl.add({
+          '@type': 'updateMessageSendSucceeded',
+          'old_message_id': 31,
+          'message': {'id': 45, 'chat_id': -100},
+        });
+        return {'id': 31, 'sending_state': {'@type': 'messageSendingStatePending'}};
+      }
+      return {'@type': 'ok'};
+    };
+    final (task, done) = vault.enqueueUpload(file, '/test.bin');
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.done);
+    expect((await db.getAll()).single.messageId, 45);
+  });
+
+  test('enqueueUpload fails fast when sendMessage returns messageSendingStateFailed', () async {
+    final dir = await Directory.systemTemp.createTemp('upload_sync_fail');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = await File('${dir.path}/test.bin').writeAsBytes([1, 2, 3]);
+    final singleTryVault = VaultService(
+      td: td,
+      db: db,
+      channel: ChannelService(td, db),
+      queue: TransferQueue(maxConcurrent: 1, maxAttempts: 1, baseBackoff: Duration.zero),
+      chatId: -100,
+    );
+    td.responses['sendMessage'] = [
+      {
+        'id': 31,
+        'sending_state': {
+          '@type': 'messageSendingStateFailed',
+          'error_message': 'FILE_PARTS_INVALID',
+        },
+      },
+    ];
+    final (task, done) = singleTryVault.enqueueUpload(file, '/test.bin');
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.failed);
+    expect(task.error.toString(), contains('FILE_PARTS_INVALID'));
+  });
+
+  test('enqueueUpload fails fast on stall timeout when no progress arrives', () async {
+    final dir = await Directory.systemTemp.createTemp('upload_stall');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = await File('${dir.path}/test.bin').writeAsBytes([1, 2, 3]);
+    final stallVault = VaultService(
+      td: td,
+      db: db,
+      channel: ChannelService(td, db),
+      queue: TransferQueue(maxConcurrent: 1, maxAttempts: 1, baseBackoff: Duration.zero),
+      chatId: -100,
+      transferStallTimeout: const Duration(milliseconds: 50),
+    );
+    td.responses['sendMessage'] = [
+      {'id': 31, 'sending_state': {'@type': 'messageSendingStatePending'}},
+    ];
+    final (task, done) = stallVault.enqueueUpload(file, '/test.bin');
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.failed);
+    expect(task.error, isA<TimeoutException>());
+  });
+
+  test('enqueueUpload ignores unrelated updateFile events when uploadFileId is null', () async {
+    final dir = await Directory.systemTemp.createTemp('upload_null_fileid');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = await File('${dir.path}/test.bin').writeAsBytes([1, 2, 3, 4]);
+    td.responses['sendMessage'] = [
+      {'id': 31, 'sending_state': {'@type': 'messageSendingStatePending'}},
+    ];
+    final (task, done) = vault.enqueueUpload(file, '/test.bin');
+    final reported = <double>[];
+    task.progress.listen(reported.add);
+    await waitForRequest('sendMessage');
+    td.updateCtrl.add({
+      '@type': 'updateFile',
+      'file': {'id': 999, 'size': 4, 'remote': {'uploaded_size': 2}},
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(reported, isEmpty);
+    td.updateCtrl.add({
+      '@type': 'updateMessageSendSucceeded',
+      'old_message_id': 31,
+      'message': {'id': 46, 'chat_id': -100},
+    });
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.done);
+  });
+
+  test('enqueueDownload completes immediately when downloadFile response is already completed and uses priority 16', () async {
+    final tmp = File('${Directory.systemTemp.path}/televault_dl_imm_${DateTime.now().microsecondsSinceEpoch}.bin');
+    await tmp.writeAsBytes([0x42]);
+    addTearDown(() async {
+      if (await tmp.exists()) await tmp.delete();
+    });
+    final digest = sha256.convert([0x42]).toString();
+    await db.upsert(f(5, '/imm.bin', sha256: digest));
+    td.responses['getMessage'] = [
+      {
+        '@type': 'message',
+        'id': 5,
+        'content': {
+          '@type': 'messageDocument',
+          'document': {'document': {'id': 50}},
+        },
+      },
+    ];
+    td.responses['getFile'] = [
+      {'@type': 'file', 'id': 50, 'size': 1, 'local': {'is_downloading_completed': false}},
+    ];
+    td.responses['downloadFile'] = [
+      {'@type': 'file', 'id': 50, 'size': 1, 'local': {'is_downloading_completed': true, 'path': tmp.path}},
+    ];
+    final (task, done) = vault.enqueueDownload((await db.getAll()).single);
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.done);
+    expect(await vault.readLocalPath(5), tmp.path);
+    final dlReq = td.sent.singleWhere((r) => r['@type'] == 'downloadFile');
+    expect(dlReq['priority'], 16);
+  });
+
+  test('enqueueDownload fails fast when TDLib stops download without completing', () async {
+    final entry = f(5, '/abort.bin');
+    await db.upsert(entry);
+    final singleTryVault = VaultService(
+      td: td,
+      db: db,
+      channel: ChannelService(td, db),
+      queue: TransferQueue(maxConcurrent: 1, maxAttempts: 1, baseBackoff: Duration.zero),
+      chatId: -100,
+    );
+    td.responses['getMessage'] = [
+      {
+        '@type': 'message',
+        'id': 5,
+        'content': {
+          '@type': 'messageDocument',
+          'document': {'document': {'id': 50}},
+        },
+      },
+    ];
+    final (task, done) = singleTryVault.enqueueDownload(entry);
+    await waitForRequest('downloadFile');
+    td.updateCtrl.add({
+      '@type': 'updateFile',
+      'file': {'id': 50, 'size': 10, 'local': {'is_downloading_active': true, 'is_downloading_completed': false, 'downloaded_size': 2}},
+    });
+    td.updateCtrl.add({
+      '@type': 'updateFile',
+      'file': {'id': 50, 'size': 10, 'local': {'is_downloading_active': false, 'is_downloading_completed': false, 'downloaded_size': 2}},
+    });
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.failed);
+  });
+
+  test('enqueueDownload fails fast on stall timeout', () async {
+    final entry = f(5, '/stall.bin');
+    await db.upsert(entry);
+    final stallVault = VaultService(
+      td: td,
+      db: db,
+      channel: ChannelService(td, db),
+      queue: TransferQueue(maxConcurrent: 1, maxAttempts: 1, baseBackoff: Duration.zero),
+      chatId: -100,
+      transferStallTimeout: const Duration(milliseconds: 50),
+    );
+    td.responses['getMessage'] = [
+      {
+        '@type': 'message',
+        'id': 5,
+        'content': {
+          '@type': 'messageDocument',
+          'document': {'document': {'id': 50}},
+        },
+      },
+    ];
+    final (task, done) = stallVault.enqueueDownload(entry);
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.failed);
+    expect(task.error, isA<TimeoutException>());
+  });
+
+  test('computeFileSha256 matches crypto sha256 for small and >= 1MB files', () async {
+    final dir = await Directory.systemTemp.createTemp('sha256_isolate');
+    addTearDown(() => dir.delete(recursive: true));
+
+    final small = await File('${dir.path}/small.bin').writeAsBytes([1, 2, 3, 4, 5]);
+    expect(await computeFileSha256(small.path), sha256.convert([1, 2, 3, 4, 5]).toString());
+
+    final bigBytes = List<int>.generate(1024 * 1024 + 37, (i) => i & 0xff);
+    final big = await File('${dir.path}/big.bin').writeAsBytes(bigBytes);
+    expect(await computeFileSha256(big.path), sha256.convert(bigBytes).toString());
+  });
+
+  test('enqueueUpload with precomputedSha256 uses provided hash in caption and DB', () async {
+    final dir = await Directory.systemTemp.createTemp('upload_precomputed_sha');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = await File('${dir.path}/test.bin').writeAsBytes([1, 2, 3]);
+    td.responses['sendMessage'] = [
+      {'id': 77, 'chat_id': -100},
+    ];
+    final (task, done) = vault.enqueueUpload(
+      file,
+      '/test.bin',
+      precomputedSha256: 'deadbeefprecomputed',
+    );
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.done);
+    final sent = td.sent.singleWhere((r) => r['@type'] == 'sendMessage');
+    final caption = ((sent['input_message_content'] as Map)['caption'] as Map)['text'] as String;
+    expect(caption, contains('"deadbeefprecomputed"'));
+    expect((await db.getAll()).single.sha256, 'deadbeefprecomputed');
+  });
+
+  test('enqueueUpload captures updateMessageSendFailed emitted synchronously during sendMessage', () async {
+    final dir = await Directory.systemTemp.createTemp('upload_sync_failed_evt');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = await File('${dir.path}/test.bin').writeAsBytes([1, 2, 3]);
+    final singleTryVault = VaultService(
+      td: td,
+      db: db,
+      channel: ChannelService(td, db),
+      queue: TransferQueue(maxConcurrent: 1, maxAttempts: 1, baseBackoff: Duration.zero),
+      chatId: -100,
+    );
+    td.onSend = (req) async {
+      if (req['@type'] == 'sendMessage') {
+        td.updateCtrl.add({
+          '@type': 'updateMessageSendFailed',
+          'old_message_id': 31,
+          'error_message': 'SYNC_SEND_FAILED',
+        });
+        return {'id': 31, 'sending_state': {'@type': 'messageSendingStatePending'}};
+      }
+      return {'@type': 'ok'};
+    };
+    final (task, done) = singleTryVault.enqueueUpload(file, '/test.bin');
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.failed);
+    expect(task.error.toString(), contains('SYNC_SEND_FAILED'));
+  });
+
+  test('enqueueDownload fails fast when downloadFile returns can_be_downloaded false and cancels on stall', () async {
+    final entry = f(5, '/undownloadable.bin');
+    await db.upsert(entry);
+    final singleTryVault = VaultService(
+      td: td,
+      db: db,
+      channel: ChannelService(td, db),
+      queue: TransferQueue(maxConcurrent: 1, maxAttempts: 1, baseBackoff: Duration.zero),
+      chatId: -100,
+    );
+    td.responses['getMessage'] = [
+      {
+        '@type': 'message',
+        'id': 5,
+        'content': {
+          '@type': 'messageDocument',
+          'document': {'document': {'id': 50}},
+        },
+      },
+    ];
+    td.responses['downloadFile'] = [
+      {'@type': 'file', 'id': 50, 'local': {'can_be_downloaded': false, 'is_downloading_completed': false}},
+    ];
+    final (task, done) = singleTryVault.enqueueDownload(entry);
+    await done.timeout(const Duration(seconds: 1));
+    expect(task.status, TransferStatus.failed);
+    expect(td.sent.where((r) => r['@type'] == 'cancelDownloadFile'), hasLength(1));
+  });
+
+  test('computeFileSha256 handles empty files', () async {
+    final dir = await Directory.systemTemp.createTemp('sha256_empty');
+    addTearDown(() => dir.delete(recursive: true));
+    final empty = await File('${dir.path}/empty.bin').writeAsBytes(const []);
+    expect(await computeFileSha256(empty.path), sha256.convert(const []).toString());
+  });
+
+  test('enqueueUpload uses bot pool, rotates on FloodWait, and falls back to main account', () async {
+    final dir = await Directory.systemTemp.createTemp('vault_bot_pool');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = await File('${dir.path}/doc.bin').writeAsBytes([1, 2, 3, 4]);
+
+    final store = BotPoolStore(dir.path)..setEnabled(true);
+    final b1 = store.addBot(token: '111111:TOKEN_ONE_1234567890123');
+    final b2 = store.addBot(token: '222222:TOKEN_TWO_1234567890123');
+
+    ScriptedTd makeBotTd({
+      required String username,
+      required bool floodOnSend,
+    }) {
+      final btd = ScriptedTd();
+      btd.onSend = (req) async {
+        switch (req['@type']) {
+          case 'getAuthorizationState':
+            return {'@type': 'authorizationStateWaitPhoneNumber'};
+          case 'checkAuthenticationBotToken':
+            btd.updateCtrl.add({
+              '@type': 'updateAuthorizationState',
+              'authorization_state': {'@type': 'authorizationStateReady'},
+            });
+            return {'@type': 'ok'};
+          case 'getMe':
+            return {
+              '@type': 'user',
+              'first_name': username,
+              'usernames': {'editable_username': username},
+            };
+          case 'getChat':
+            return {'@type': 'chat', 'id': -100};
+          case 'sendMessage':
+            if (floodOnSend) {
+              throw TdException(429, 'Too Many Requests: retry after 20');
+            }
+            return {'id': 901, 'chat_id': -100};
+          default:
+            return {'@type': 'ok'};
+        }
+      };
+      return btd;
+    }
+
+    final botTds = <String, ScriptedTd>{
+      b1.id: makeBotTd(username: 'bot_flood', floodOnSend: true),
+      b2.id: makeBotTd(username: 'bot_ok', floodOnSend: false),
+    };
+    final pool = BotUploadPool(
+      store: store,
+      rootDataDir: dir.path,
+      getApiCredentials: () => (apiId: 1, apiHash: 'hash'),
+      createClient: ({required botId, required tdDir, required filesDir}) async =>
+          botTds[botId]!,
+    );
+    addTearDown(pool.dispose);
+    await pool.syncClients();
+
+    final botVault = VaultService(
+      td: td,
+      db: db,
+      channel: ChannelService(td, db),
+      queue: TransferQueue(maxConcurrent: 1, baseBackoff: Duration.zero),
+      chatId: -100,
+      botUploadPool: pool,
+    );
+
+    final (task, done) = botVault.enqueueUpload(file, '/doc.bin');
+    await done.timeout(const Duration(seconds: 2));
+    expect(task.status, TransferStatus.done);
+    expect(task.uploaderType, 'bot');
+    expect(task.uploaderLabel, '@bot_ok');
+    expect(td.sent.where((r) => r['@type'] == 'sendMessage'), isEmpty);
+    expect(
+      pool.getSnapshot().bots.firstWhere((b) => b.id == b1.id).status,
+      BotWorkerStatus.cooldown,
+    );
+
+    // Disable bot_ok so remaining bot is on cooldown -> falls back to main account.
+    store.toggleBot(b2.id, false);
+    await pool.syncClients();
+    td.responses['sendMessage'] = [
+      {'id': 902, 'chat_id': -100},
+    ];
+    final (fallbackTask, fallbackDone) = botVault.enqueueUpload(file, '/doc2.bin');
+    await fallbackDone.timeout(const Duration(seconds: 2));
+    expect(fallbackTask.status, TransferStatus.done);
+    expect(fallbackTask.uploaderType, 'account');
+    expect(fallbackTask.uploaderLabel, isNull);
+    expect(td.sent.where((r) => r['@type'] == 'sendMessage'), hasLength(1));
   });
 }

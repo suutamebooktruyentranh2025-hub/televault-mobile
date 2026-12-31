@@ -43,6 +43,10 @@ class _FakeTdClient extends ScriptedTd implements TdClient {
   bool legacySetTdlibParameters = true;
 
   @override
+  Future<TdSubClient> createSubClient() =>
+      Future.error(UnsupportedError('Not supported in fake'));
+
+  @override
   Future<void> close() async {
     await updateCtrl.close();
   }

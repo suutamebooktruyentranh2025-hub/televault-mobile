@@ -135,6 +135,18 @@ class _DirectionProgress extends StatelessWidget {
       fontFeatures: const [FontFeature.tabularFigures()],
     );
     final title = tasks.length > 1 ? '$label · ${tasks.length}' : label;
+    final activeBots = {
+      for (final task in tasks)
+        if (task.uploaderType == 'bot' &&
+            task.uploaderLabel != null &&
+            task.uploaderLabel!.isNotEmpty)
+          task.uploaderLabel!,
+    }.toList(growable: false);
+    final botBadgeText = activeBots.isEmpty
+        ? null
+        : (activeBots.length == 1
+            ? activeBots.first
+            : '${activeBots.first} +${activeBots.length - 1}');
     return StreamBuilder<void>(
       stream: _updates,
       builder: (context, _) {
@@ -164,14 +176,68 @@ class _DirectionProgress extends StatelessWidget {
                     builder: (context, box) {
                       final scale =
                           MediaQuery.textScalerOf(context).scale(12) / 12;
+                      final showBotBadge =
+                          botBadgeText != null && box.maxWidth >= 150 * scale;
                       return Row(
                         children: [
                           Expanded(
-                            child: Text(
-                              title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: style,
+                            child: Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: style,
+                                  ),
+                                ),
+                                if (showBotBadge) ...[
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: ConstrainedBox(
+                                      constraints:
+                                          const BoxConstraints(maxWidth: 110),
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          color: color.withValues(alpha: 0.12),
+                                          borderRadius:
+                                              BorderRadius.circular(6),
+                                        ),
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 5,
+                                            vertical: 1.5,
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                Icons.smart_toy_outlined,
+                                                size: 11,
+                                                color: color,
+                                              ),
+                                              const SizedBox(width: 3),
+                                              Flexible(
+                                                child: Text(
+                                                  botBadgeText,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: style?.copyWith(
+                                                    fontSize: 10.5,
+                                                    color: color,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
                           ),
                           if (speed > 0 && box.maxWidth >= 200 * scale) ...[

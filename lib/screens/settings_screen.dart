@@ -12,10 +12,15 @@ import '../providers/session_provider.dart';
 import '../services/crypto/tvenc_key_service.dart';
 import '../services/crypto/tvenc_platform.dart';
 import '../services/save_as_access.dart';
+import '../services/telegram/bot_pool_store.dart';
+import '../services/telegram/bot_upload_pool.dart';
 import '../settings/app_settings.dart';
 import '../theme/crawler_theme.dart';
 import '../update/app_update_checker.dart';
 import '../update/github_release_config.dart';
+import '../utils/bot_error_display.dart';
+import '../utils/transfer_concurrency.dart';
+import '../utils/transfer_format.dart';
 import '../widgets/app_breakpoints.dart';
 import '../widgets/app_ui_components.dart';
 import '../widgets/app_update_modal.dart';
@@ -230,12 +235,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
     SessionProvider session,
     Map<String, String> s,
   ) async {
-    final current = session.queue.maxConcurrent.clamp(1, 5);
+    final config = buildConcurrentTransferOptions(
+      enabledBotCount: session.enabledUploadBotCount,
+      currentValue: session.queue.maxConcurrent,
+    );
+    final current = session.queue.maxConcurrent.clamp(1, config.maxOption);
     final picked = await showAppOptionsSheet<int>(
       context,
       title: s['settings_transfers']!,
       options: [
-        for (final n in [1, 2, 3, 4, 5])
+        for (final n in config.options)
           AppSheetOption<int>(
             value: n,
             icon: Icons.swap_vert_rounded,
@@ -247,6 +256,263 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (picked == null || !mounted || !session.hasBoot) return;
     setState(() => session.queue.maxConcurrent = picked);
     await session.boot.db.setMaxConcurrentTransfers(picked);
+  }
+
+  Future<void> _showAddBotDialog(
+    SessionProvider session,
+    AppSettingsProvider settings,
+  ) async {
+    final added = await showDialog<bool>(
+      context: context,
+      builder: (_) => _AddBotDialog(session: session, settings: settings),
+    );
+    if (added == true && mounted) setState(() {});
+  }
+
+  Future<void> _testBot(
+    SessionProvider session,
+    AppSettingsProvider settings,
+    BotWorkerSnapshot bot,
+  ) async {
+    final res = await session.testUploadBot(bot.id);
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final label = res.username.isNotEmpty
+        ? res.username
+        : (bot.username.isNotEmpty ? bot.username : bot.name);
+    String message;
+    if (!res.ok) {
+      final err = formatBotLastError(
+            res.error,
+            (key, [params]) => settings.t(key, params ?? const {}),
+          ) ??
+          res.error ??
+          '';
+      message = settings.t('upload_boost_test_fail', {'error': err});
+    } else if (res.canPost == false) {
+      message = settings.t('upload_boost_test_no_rights', {'username': label});
+    } else if (res.canPost == true) {
+      message = settings.t('upload_boost_test_ok', {'username': label});
+    } else {
+      message = settings.t('upload_boost_test_ok_no_channel', {'username': label});
+    }
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Widget _buildBotPoolCard(
+    BuildContext context,
+    SessionProvider session,
+    AppSettingsProvider settings,
+  ) {
+    final s = settings.labels;
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final snap = session.botPoolSnapshot;
+    return AppSurfaceCard(
+      icon: Icons.smart_toy_outlined,
+      title: s['upload_boost_title']!,
+      padding: const EdgeInsets.all(12),
+      child: _SettingsGroupBox(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        s['upload_boost_enable']!,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        s['upload_boost_enable_hint']!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Switch(
+                  value: snap.enabled,
+                  onChanged: session.hasBoot
+                      ? (v) => unawaited(session.setBotPoolEnabled(v))
+                      : null,
+                ),
+              ],
+            ),
+          ),
+          if (snap.bots.isEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+              child: Text(
+                s['upload_boost_empty']!,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            )
+          else
+            for (final bot in snap.bots)
+              _buildBotRow(context, session, settings, bot),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: FilledButton.tonalIcon(
+                onPressed: session.hasBoot
+                    ? () => _showAddBotDialog(session, settings)
+                    : null,
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: Text(s['upload_boost_add_bot']!),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBotRow(
+    BuildContext context,
+    SessionProvider session,
+    AppSettingsProvider settings,
+    BotWorkerSnapshot bot,
+  ) {
+    final s = settings.labels;
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final title = bot.username.isNotEmpty
+        ? '@${bot.username}'
+        : (bot.name.isNotEmpty ? bot.name : bot.maskedToken);
+    final (String statusLabel, Color bg, Color fg) = switch (bot.status) {
+      BotWorkerStatus.ready => (
+          s['upload_boost_status_ready']!,
+          cs.tertiary.withValues(alpha: 0.14),
+          cs.tertiary,
+        ),
+      BotWorkerStatus.starting => (
+          s['upload_boost_status_starting']!,
+          cs.primary.withValues(alpha: 0.14),
+          cs.primary,
+        ),
+      BotWorkerStatus.cooldown => (
+          settings.t('upload_boost_status_cooldown', {
+            'sec': '${bot.cooldownRemainingSec}',
+          }),
+          cs.error.withValues(alpha: 0.14),
+          cs.error,
+        ),
+      BotWorkerStatus.error => (
+          s['upload_boost_status_error']!,
+          cs.error.withValues(alpha: 0.14),
+          cs.error,
+        ),
+      BotWorkerStatus.disabled => (
+          s['upload_boost_status_disabled']!,
+          cs.surfaceContainerHighest,
+          cs.onSurfaceVariant,
+        ),
+      BotWorkerStatus.stopped => (
+          s['upload_boost_status_stopped']!,
+          cs.surfaceContainerHighest,
+          cs.onSurfaceVariant,
+        ),
+    };
+    final errText = formatBotLastError(
+      bot.lastError,
+      (key, [params]) => settings.t(key, params ?? const {}),
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        AppStatusBadge(
+                          label: statusLabel,
+                          backgroundColor: bg,
+                          foregroundColor: fg,
+                        ),
+                        if (bot.activeUploads > 0)
+                          AppStatusBadge(
+                            label: settings.t('upload_boost_active_uploads', {
+                              'count': '${bot.activeUploads}',
+                            }),
+                            backgroundColor: cs.primary.withValues(alpha: 0.14),
+                            foregroundColor: cs.primary,
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      [
+                        bot.maskedToken,
+                        if (bot.uploadedBytes24h > 0)
+                          settings.t('upload_boost_uploaded_24h', {
+                            'size': formatTransferBytes(bot.uploadedBytes24h),
+                          }),
+                      ].join(' · '),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.network_check_rounded, size: 19),
+                tooltip: s['upload_boost_test']!,
+                onPressed: () => unawaited(_testBot(session, settings, bot)),
+              ),
+              Switch(
+                value: bot.enabled,
+                onChanged: (v) =>
+                    unawaited(session.toggleUploadBot(bot.id, v)),
+              ),
+              IconButton(
+                icon: Icon(Icons.delete_outline_rounded, size: 19, color: cs.error),
+                tooltip: s['upload_boost_delete']!,
+                onPressed: () => unawaited(session.removeUploadBot(bot.id)),
+              ),
+            ],
+          ),
+          if (errText != null && errText.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              errText,
+              style: theme.textTheme.bodySmall?.copyWith(color: cs.error),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   Future<void> _pickCacheLimit(
@@ -445,7 +711,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final swatches =
         isDark ? activePreset.darkSwatches : activePreset.lightSwatches;
     final pagePad = AppBreakpoints.pagePadding(context);
-    final maxConcurrent = session.queue.maxConcurrent.clamp(1, 5);
+    final maxConcurrent = session.queue.maxConcurrent.clamp(1, 20);
     final activeAccountName = _activeAccountName(session);
     final visibleTabs =
         AppTabSettings.normalizeVisibleTabIds(settings.visibleTabIds);
@@ -1089,6 +1355,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               const SizedBox(height: 14),
 
+              // 2a. Upload Bot Pool section
+              _buildBotPoolCard(context, session, settings),
+              const SizedBox(height: 14),
+
               // 2b. Encrypted Video Security (TVENC1) section
               if (keyService != null) ...[
                 AppSurfaceCard(
@@ -1475,6 +1745,126 @@ final class _SettingsGroupBox extends StatelessWidget {
           ],
         ],
       ),
+    );
+  }
+}
+
+class _AddBotDialog extends StatefulWidget {
+  final SessionProvider session;
+  final AppSettingsProvider settings;
+
+  const _AddBotDialog({
+    required this.session,
+    required this.settings,
+  });
+
+  @override
+  State<_AddBotDialog> createState() => _AddBotDialogState();
+}
+
+class _AddBotDialogState extends State<_AddBotDialog> {
+  final _tokenCtrl = TextEditingController();
+  final _nameCtrl = TextEditingController();
+  String? _errorText;
+  bool _submitting = false;
+
+  @override
+  void dispose() {
+    _tokenCtrl.dispose();
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final s = widget.settings.labels;
+    final token = _tokenCtrl.text.trim();
+    if (!isValidBotToken(token)) {
+      setState(() => _errorText = s['upload_boost_token_invalid']!);
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+    });
+    try {
+      await widget.session.addUploadBot(
+        token: token,
+        name: _nameCtrl.text.trim(),
+      );
+      if (mounted) Navigator.pop(context, true);
+    } on StateError {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _errorText = s['upload_boost_token_duplicate']!;
+        });
+      }
+    } on FormatException {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _errorText = s['upload_boost_token_invalid']!;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _errorText = e.toString().replaceAll(token, '***');
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.settings.labels;
+    return AlertDialog(
+      title: Text(s['upload_boost_dialog_title']!),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              s['upload_boost_dialog_hint']!,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _tokenCtrl,
+              decoration: InputDecoration(
+                labelText: s['upload_boost_token_label']!,
+                hintText: s['upload_boost_token_hint']!,
+                errorText: _errorText,
+              ),
+              obscureText: true,
+              enableSuggestions: false,
+              autocorrect: false,
+              enabled: !_submitting,
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _nameCtrl,
+              decoration: InputDecoration(
+                labelText: s['upload_boost_name_label']!,
+              ),
+              enabled: !_submitting,
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.pop(context, false),
+          child: Text(s['action_cancel']!),
+        ),
+        FilledButton(
+          onPressed: _submitting ? null : _submit,
+          child: Text(s['upload_boost_add_bot']!),
+        ),
+      ],
     );
   }
 }

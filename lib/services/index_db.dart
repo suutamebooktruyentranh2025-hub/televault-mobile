@@ -859,6 +859,18 @@ class IndexDb {
     return rows.isEmpty ? null : _toEntry(rows.first);
   }
 
+  Future<String?> getLocalPath(int messageId) async {
+    final rows = await _db.query(
+      'files',
+      columns: ['local_path'],
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['local_path'] as String?;
+  }
+
   Future<void> setLocalPath(int messageId, String? localPath) async {
     await _db.update('files', {'local_path': localPath},
         where: 'message_id = ?', whereArgs: [messageId]);
@@ -1040,11 +1052,11 @@ class IndexDb {
     if (rows.isEmpty) return 2;
     final parsed = int.tryParse(rows.first['value'] as String);
     if (parsed == null) return 2;
-    return parsed.clamp(1, 5);
+    return parsed.clamp(1, 20);
   }
 
   Future<void> setMaxConcurrentTransfers(int value) async {
-    final clamped = value.clamp(1, 5);
+    final clamped = value.clamp(1, 20);
     await _db.insert('kv', {'key': 'max_concurrent_transfers', 'value': '$clamped'},
         conflictAlgorithm: ConflictAlgorithm.replace);
   }

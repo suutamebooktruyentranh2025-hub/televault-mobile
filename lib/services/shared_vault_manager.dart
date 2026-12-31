@@ -11,6 +11,7 @@ import '../utils/search_text.dart';
 import '../utils/trash.dart';
 import '../utils/version_archive.dart';
 import 'index_db.dart';
+import 'telegram/bot_upload_pool.dart';
 import 'telegram/channel_service.dart';
 import 'telegram/td_client.dart';
 import 'telegram/vault_permissions.dart';
@@ -341,6 +342,7 @@ class SharedVaultManager {
     int chatId,
     TransferQueue queue, {
     bool legacyTdApi = true,
+    BotUploadPool? botUploadPool,
   }) async {
     final info = _vaults.where((v) => v.chatId == chatId).firstOrNull;
     if (info == null || !info.isOwner) return null;
@@ -348,7 +350,12 @@ class SharedVaultManager {
     inst.channel.listenUpdates(chatId);
     inst.changesSub?.cancel();
     inst.changesSub = inst.channel.changes.stream.listen((_) => _notifyChanges());
-    final service = vaultServiceFor(chatId, queue, legacyTdApi: legacyTdApi);
+    final service = vaultServiceFor(
+      chatId,
+      queue,
+      legacyTdApi: legacyTdApi,
+      botUploadPool: botUploadPool,
+    );
     if (service == null) return null;
     return (
       db: inst.db,
@@ -363,11 +370,13 @@ class SharedVaultManager {
     int chatId,
     TransferQueue queue, {
     bool legacyTdApi = true,
+    BotUploadPool? botUploadPool,
   }) async {
     final opened = await openOwnedVault(
       chatId,
       queue,
       legacyTdApi: legacyTdApi,
+      botUploadPool: botUploadPool,
     );
     if (opened == null) return null;
     if (opened.needsScan) {
@@ -381,11 +390,17 @@ class SharedVaultManager {
     int chatId,
     TransferQueue queue, {
     bool legacyTdApi = true,
+    BotUploadPool? botUploadPool,
   }) async {
     final info = _vaults.where((v) => v.chatId == chatId).firstOrNull;
     if (info == null || !info.canWrite) return null;
     await scanVault(chatId);
-    return vaultServiceFor(chatId, queue, legacyTdApi: legacyTdApi);
+    return vaultServiceFor(
+      chatId,
+      queue,
+      legacyTdApi: legacyTdApi,
+      botUploadPool: botUploadPool,
+    );
   }
 
   /// Returns a [VaultService] scoped to [chatId] using the shared [queue].
@@ -393,11 +408,14 @@ class SharedVaultManager {
     int chatId,
     TransferQueue queue, {
     bool legacyTdApi = true,
+    BotUploadPool? botUploadPool,
   }) {
     final inst = _instances[chatId];
     if (inst == null) return null;
     final existing = inst.vaultService;
-    if (existing != null && identical(existing.queue, queue)) {
+    if (existing != null &&
+        identical(existing.queue, queue) &&
+        identical(existing.botUploadPool, botUploadPool)) {
       return existing;
     }
     final service = VaultService(
@@ -407,6 +425,7 @@ class SharedVaultManager {
       queue: queue,
       chatId: chatId,
       legacyTdApi: legacyTdApi,
+      botUploadPool: botUploadPool,
     );
     inst.vaultService = service;
     return service;

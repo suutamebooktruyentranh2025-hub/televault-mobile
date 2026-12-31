@@ -297,7 +297,21 @@ class _TaskList extends StatelessWidget {
     final hasActive = allKindTasks.any((t) => t.canCancel);
     final hasFailed = allKindTasks.any((t) => t.canRetry);
     final paused = queue.isKindPaused(kind);
-    final showActions = hasActive || hasFailed;
+    final activeBotCounts = <String, int>{};
+    if (kind == TransferKind.upload) {
+      for (final t in allKindTasks) {
+        if (t.status == TransferStatus.running &&
+            t.uploaderType == 'bot' &&
+            t.uploaderLabel != null &&
+            t.uploaderLabel!.isNotEmpty) {
+          activeBotCounts[t.uploaderLabel!] =
+              (activeBotCounts[t.uploaderLabel!] ?? 0) + 1;
+        }
+      }
+    }
+    final showActions = hasActive || hasFailed || activeBotCounts.isNotEmpty;
+    final cs = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
 
     final listContent = tasks.isEmpty
         ? AppEmptyState(
@@ -317,53 +331,106 @@ class _TaskList extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              if (hasActive)
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        if (activeBotCounts.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 8, 14, 2),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  settings.t('upload_active_bots_label'),
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: cs.onSurfaceVariant,
                   ),
-                  icon: Icon(
-                    paused ? Icons.play_arrow_rounded : Icons.pause_rounded,
-                    size: 16,
-                  ),
-                  label: Text(
-                    paused
-                        ? (s['transfers_resume_all'] ?? 'Resume')
-                        : (s['transfers_pause_all'] ?? 'Pause'),
-                  ),
-                  onPressed: () =>
-                      paused ? queue.resumeKind(kind) : queue.pauseKind(kind),
                 ),
-              if (hasActive)
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                for (final entry in activeBotCounts.entries)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: cs.primary.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.smart_toy_outlined,
+                          size: 12,
+                          color: cs.primary,
+                        ),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            entry.value > 1
+                                ? '${entry.key} ×${entry.value}'
+                                : entry.key,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: cs.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                  icon: const Icon(Icons.close_rounded, size: 16),
-                  label: Text(settings.t('transfers_cancel_all')),
-                  onPressed: () => queue.cancelKind(kind),
-                ),
-              if (hasFailed)
-                FilledButton.tonalIcon(
-                  style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  icon: const Icon(Icons.refresh_rounded, size: 16),
-                  label: Text(s['transfers_retry_failed'] ?? 'Retry failed'),
-                  onPressed: () => queue.retryFailedKind(kind),
-                ),
-            ],
+              ],
+            ),
           ),
-        ),
+        if (hasActive || hasFailed)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                if (hasActive)
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: Icon(
+                      paused ? Icons.play_arrow_rounded : Icons.pause_rounded,
+                      size: 16,
+                    ),
+                    label: Text(
+                      paused
+                          ? (s['transfers_resume_all'] ?? 'Resume')
+                          : (s['transfers_pause_all'] ?? 'Pause'),
+                    ),
+                    onPressed: () =>
+                        paused ? queue.resumeKind(kind) : queue.pauseKind(kind),
+                  ),
+                if (hasActive)
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: const Icon(Icons.close_rounded, size: 16),
+                    label: Text(settings.t('transfers_cancel_all')),
+                    onPressed: () => queue.cancelKind(kind),
+                  ),
+                if (hasFailed)
+                  FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                    label: Text(s['transfers_retry_failed'] ?? 'Retry failed'),
+                    onPressed: () => queue.retryFailedKind(kind),
+                  ),
+              ],
+            ),
+          ),
         const Divider(height: 1),
         Expanded(child: listContent),
       ],

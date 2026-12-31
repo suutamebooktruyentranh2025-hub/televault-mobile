@@ -8,6 +8,8 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:televault/models/caption_codec.dart';
 import 'package:televault/models/vault_entry.dart';
 import 'package:televault/services/shared_vault_manager.dart';
+import 'package:televault/services/telegram/bot_pool_store.dart';
+import 'package:televault/services/telegram/bot_upload_pool.dart';
 import 'package:televault/services/transfer_service.dart';
 
 import 'helpers/scripted_td.dart';
@@ -398,6 +400,59 @@ void main() {
     expect(td.historyRequests, 2);
     expect(progress1, [1]);
     expect(progress2, [1]);
+
+    await manager.dispose();
+  });
+
+  test('openOwnedVault and ensureWritableSharedVault forward botUploadPool', () async {
+    final td = ScriptedTd();
+    td.responses['getChats'] = [
+      {'chat_ids': [300]},
+    ];
+    td.responses['getChat'] = [
+      {'id': 300, 'title': 'Owned Extra', 'type': {'@type': 'chatTypeSupergroup', 'is_channel': true, 'supergroup_id': 30}},
+    ];
+    td.responses['getSupergroup'] = [
+      {'status': {'@type': 'chatMemberStatusCreator'}},
+    ];
+    td.responses['getSupergroupFullInfo'] = [
+      {'description': '#televault-v1 extra'},
+    ];
+    td.responses['getChatHistory'] = [
+      {'@type': 'messages', 'messages': []},
+    ];
+
+    final manager = SharedVaultManager(
+      td: td,
+      ownChatId: 100,
+      userDataPath: tempDir.path,
+      dbFactory: databaseFactoryFfi,
+    );
+    await manager.discover();
+
+    final store = BotPoolStore(tempDir.path);
+    final pool = BotUploadPool(
+      store: store,
+      rootDataDir: tempDir.path,
+      getApiCredentials: () => (apiId: 1, apiHash: 'hash'),
+      createClient: ({required botId, required tdDir, required filesDir}) async =>
+          ScriptedTd(),
+    );
+    addTearDown(pool.dispose);
+
+    final queue = TransferQueue();
+    addTearDown(queue.dispose);
+    final opened = await manager.openOwnedVault(300, queue, botUploadPool: pool);
+    expect(opened, isNotNull);
+    expect(identical(opened!.vault.botUploadPool, pool), isTrue);
+
+    final shared = await manager.ensureWritableSharedVault(
+      300,
+      queue,
+      botUploadPool: pool,
+    );
+    expect(shared, isNotNull);
+    expect(identical(shared!.botUploadPool, pool), isTrue);
 
     await manager.dispose();
   });

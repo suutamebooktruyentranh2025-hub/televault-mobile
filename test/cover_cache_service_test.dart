@@ -371,4 +371,44 @@ void main() {
     expect(td.sent.where((r) => r['@type'] == 'getMessage').length, 2);
     svc.dispose();
   });
+
+  test('cancels TDLib download when cover request times out', () async {
+    final td = ScriptedTd();
+    td.responses['getMessage'] = [
+      {
+        '@type': 'message',
+        'id': 88,
+        'chat_id': -100,
+        'content': {
+          '@type': 'messageDocument',
+          'document': {
+            'file_name': 'slow.jpg',
+            'thumbnail': {'file': {'id': 880}},
+            'document': {'id': 881, 'size': 1000},
+          },
+        },
+      },
+    ];
+    td.responses['downloadFile'] = [
+      {
+        '@type': 'file',
+        'id': 880,
+        'local': {'is_downloading_completed': false},
+      },
+    ];
+
+    final svc = CoverCacheService(
+      td: td,
+      cacheRootPath: p.join(tempDir.path, 'covers'),
+      requestTimeout: const Duration(milliseconds: 40),
+    );
+    final result = await svc.getCoverPath(chatId: -100, messageId: 88);
+    expect(result, isNull);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    final cancelReq = td.sent.where((r) => r['@type'] == 'cancelDownloadFile').toList();
+    expect(cancelReq, hasLength(1));
+    expect(cancelReq.first['file_id'], 880);
+    expect(cancelReq.first['only_if_pending'], false);
+    svc.dispose();
+  });
 }

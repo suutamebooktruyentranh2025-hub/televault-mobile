@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -14,13 +15,59 @@ import '../models/vault_entry.dart';
 import 'crypto/tvenc_format.dart';
 import 'file_intake.dart';
 import 'index_db.dart';
+import 'telegram/bot_upload_pool.dart';
 import 'telegram/channel_service.dart';
 import 'telegram/td_api_builders.dart';
 import 'telegram/td_client.dart';
 import 'transfer_service.dart';
 import 'vault_ops.dart';
+import '../utils/bot_error_display.dart';
+import '../utils/flood_wait.dart';
 import '../utils/folder_tags.dart';
 import '../utils/trash.dart';
+
+const int _kIsolateSha256ThresholdBytes = 1024 * 1024;
+
+class _SingleDigestSink implements Sink<Digest> {
+  Digest? value;
+  @override
+  void add(Digest data) {
+    value = data;
+  }
+
+  @override
+  void close() {}
+}
+
+String _sha256FileSync(String path) {
+  final sink = _SingleDigestSink();
+  final input = sha256.startChunkedConversion(sink);
+  final raf = File(path).openSync(mode: FileMode.read);
+  try {
+    final buffer = Uint8List(256 * 1024);
+    while (true) {
+      final read = raf.readIntoSync(buffer);
+      if (read <= 0) break;
+      input.add(Uint8List.sublistView(buffer, 0, read));
+    }
+  } finally {
+    raf.closeSync();
+  }
+  input.close();
+  return sink.value!.toString();
+}
+
+/// Computes the hex SHA-256 of [path], offloading files >= 1 MB to a worker
+/// isolate with bounded 256 KB reads so the UI isolate stays responsive.
+Future<String> computeFileSha256(String path) async {
+  final file = File(path);
+  final length = await file.length();
+  if (length >= _kIsolateSha256ThresholdBytes) {
+    return Isolate.run(() => _sha256FileSync(path));
+  }
+  final digest = await sha256.bind(file.openRead()).first;
+  return digest.toString();
+}
 
 enum FolderMoveReason { intoDescendant }
 
@@ -38,6 +85,8 @@ class VaultService {
   final TransferQueue queue;
   final int chatId;
   final bool legacyTdApi;
+  final Duration transferStallTimeout;
+  final BotUploadPool? botUploadPool;
   int _taskSeq = 0;
   Future<void>? _conflictRun;
 
@@ -48,6 +97,8 @@ class VaultService {
     required this.queue,
     required this.chatId,
     this.legacyTdApi = true,
+    this.transferStallTimeout = const Duration(minutes: 3),
+    this.botUploadPool,
   });
 
   TransferTask _attachTaskCallbacks(TransferTask task) {
@@ -449,8 +500,10 @@ class VaultService {
   }
 
   Future<String> _sha256Of(File file, [TransferTask? task]) async {
-    final digest = await sha256.bind(_readFile(file, task)).first;
-    return digest.toString();
+    task?.throwIfCancelled();
+    final digest = await computeFileSha256(file.path);
+    task?.throwIfCancelled();
+    return digest;
   }
 
   Future<bool> _isUploadAlreadyOnVault(PendingTransfer p) async {
@@ -491,14 +544,13 @@ class VaultService {
     return -1;
   }
 
-  Future<String?> readLocalPath(int messageId) async {
-    for (final row in await db.getAll()) {
-      if (row.messageId == messageId) return row.localPath;
-    }
-    return null;
-  }
+  Future<String?> readLocalPath(int messageId) => db.getLocalPath(messageId);
 
-  (TransferTask, Future<void>) enqueueUpload(File local, String destPath) {
+  (TransferTask, Future<void>) enqueueUpload(
+    File local,
+    String destPath, {
+    String? precomputedSha256,
+  }) {
     final label = destPath.substring(destPath.lastIndexOf('/') + 1);
     late final TransferTask task;
     task = _attachTaskCallbacks(TransferTask(
@@ -507,7 +559,13 @@ class VaultService {
       label: label,
       localPath: local.path,
       destPath: destPath,
-      run: (report) => _runUpload(task, local, destPath, report),
+      run: (report) => _runUpload(
+        task,
+        local,
+        destPath,
+        report,
+        precomputedSha256: precomputedSha256,
+      ),
     ));
     final done = _enqueue(task, local.length);
     return (task, done);
@@ -609,15 +667,18 @@ class VaultService {
     }
   }
 
-  Future<void> _stopTransfer(Map<String, dynamic> request) async {
+  Future<void> _stopTransfer(
+    Map<String, dynamic> request, {
+    TdSender? sender,
+  }) async {
     try {
-      await td.send(request);
+      await (sender ?? td).send(request);
     } catch (_) {
       // The transfer may already have completed or the client may be closed.
     }
   }
 
-  Future<int> _sendAndAwaitDocument({
+  Future<int> _sendDocumentWithBotPool({
     required TransferTask task,
     required File file,
     required String captionText,
@@ -626,11 +687,99 @@ class VaultService {
     bool disableContentTypeDetection = true,
     bool isPart = false,
   }) async {
+    final pool = botUploadPool;
+    if (pool != null && pool.isEnabled) {
+      final triedBots = <String>{};
+      for (var botAttempt = 0; botAttempt < 5; botAttempt++) {
+        task.throwIfCancelled();
+        final lease = await task.waitFor(
+          pool.acquireBot(chatId, excludeBotIds: triedBots),
+        );
+        if (lease == null) break;
+        triedBots.add(lease.botId);
+        final startedAt = DateTime.now();
+        try {
+          task.throwIfCancelled();
+          task.uploaderLabel = lease.uploaderLabel;
+          task.uploaderType = 'bot';
+          queue.notifyTaskChanged(task);
+          final messageId = await _sendAndAwaitDocument(
+            sender: lease.client,
+            task: task,
+            file: file,
+            captionText: captionText,
+            totalBytes: totalBytes,
+            report: report,
+            disableContentTypeDetection: disableContentTypeDetection,
+            isPart: isPart,
+          );
+          final elapsedSec =
+              DateTime.now().difference(startedAt).inMicroseconds / 1e6;
+          final safeElapsed = elapsedSec < 0.05 ? 0.05 : elapsedSec;
+          lease.reportSuccess(
+            bytes: totalBytes,
+            speedBps: totalBytes / safeElapsed,
+          );
+          return messageId;
+        } catch (e) {
+          if (task.status == TransferStatus.cancelled ||
+              e is TransferCancelledException) {
+            rethrow;
+          }
+          final floodSec = parseFloodWaitSeconds(e);
+          if (floodSec != null) {
+            lease.reportFlood(floodSec);
+          } else if (isBotAccessError(e)) {
+            lease.reportInaccessible(chatId, e.toString());
+          } else {
+            lease.reportError(e.toString());
+            debugPrint(
+              '[VaultService] Bot ${lease.uploaderLabel} upload failed, '
+              'falling back: ${e.runtimeType}',
+            );
+          }
+        } finally {
+          lease.release();
+        }
+      }
+    }
+
+    task.uploaderLabel = null;
+    task.uploaderType = 'account';
+    queue.notifyTaskChanged(task);
+    return _sendAndAwaitDocument(
+      sender: td,
+      task: task,
+      file: file,
+      captionText: captionText,
+      totalBytes: totalBytes,
+      report: report,
+      disableContentTypeDetection: disableContentTypeDetection,
+      isPart: isPart,
+    );
+  }
+
+  Future<int> _sendAndAwaitDocument({
+    TdSender? sender,
+    required TransferTask task,
+    required File file,
+    required String captionText,
+    required int totalBytes,
+    required ProgressReporter report,
+    bool disableContentTypeDetection = true,
+    bool isPart = false,
+  }) async {
+    final activeSender = sender ?? td;
     task.throwIfCancelled();
     int? tempId;
     int? messageId;
+    final earlyUpdates = <Map<String, dynamic>>[];
+    StreamSubscription<Map<String, dynamic>>? earlySub;
+    var handedOff = false;
     try {
-      final sent = await td.send({
+      // Subscribe before sendMessage so fast/synchronous TDLib updates are never missed.
+      earlySub = activeSender.updates.listen(earlyUpdates.add);
+      final sent = await activeSender.send({
         '@type': 'sendMessage',
         'chat_id': chatId,
         'input_message_content': inputMessageDocument(
@@ -644,20 +793,44 @@ class VaultService {
       if (tempId < 0) {
         throw StateError('sendMessage không trả message id');
       }
-      channel.markUploadPending(tempId);
       final message = (sent['message'] as Map<String, dynamic>?) ?? sent;
+      final sendingState = message['sending_state'] as Map<String, dynamic>?;
+      final sendingType = sendingState?['@type'] as String?;
+      if (sendingType == null) {
+        await earlySub.cancel();
+        earlySub = null;
+        if (!isPart) task.markCommitted();
+        report(1, bytesDone: totalBytes, bytesTotal: totalBytes);
+        return tempId;
+      }
+      if (sendingType == 'messageSendingStateFailed') {
+        await earlySub.cancel();
+        earlySub = null;
+        throw Exception(
+          sendingState?['error_message'] as String? ?? 'Gửi Telegram thất bại',
+        );
+      }
+
+      channel.markUploadPending(tempId);
       final uploadFileId = channel.tdFileIdFromMessage(message);
+      handedOff = true;
       messageId = await _awaitUploadComplete(
         tempId,
         report,
+        sender: activeSender,
         task: task,
         isPart: isPart,
-        pending: (message['sending_state'] as Map?)?['@type'] == 'messageSendingStatePending',
+        pending: sendingType == 'messageSendingStatePending',
         totalBytes: totalBytes,
         uploadFileId: uploadFileId,
+        initialUpdates: earlyUpdates,
+        existingSub: earlySub,
       );
       return messageId;
     } finally {
+      if (!handedOff) {
+        await earlySub?.cancel();
+      }
       channel.clearUploadPending(tempId, messageId);
     }
   }
@@ -751,7 +924,7 @@ class VaultService {
           mtime: DateTime.now().toUtc(),
           enc: encMeta,
         );
-        manifestMsgId = await _sendAndAwaitDocument(
+        manifestMsgId = await _sendDocumentWithBotPool(
           task: task,
           file: stagingFile,
           captionText: encodeCaption(entry),
@@ -788,7 +961,7 @@ class VaultService {
               dest: shardFile,
             );
             final partOffset = offset;
-            final shardMsgId = await _sendAndAwaitDocument(
+            final shardMsgId = await _sendDocumentWithBotPool(
               task: task,
               isPart: true,
               file: shardFile,
@@ -836,7 +1009,7 @@ class VaultService {
           parts: parts,
           enc: encMeta,
         );
-        manifestMsgId = await _sendAndAwaitDocument(
+        manifestMsgId = await _sendDocumentWithBotPool(
           task: task,
           file: manifestPlaceholder,
           captionText: encodeCaption(entry),
@@ -868,12 +1041,18 @@ class VaultService {
   }
 
   Future<void> _runUpload(
-    TransferTask task, File local, String destPath, ProgressReporter report,
-  ) async {
+    TransferTask task,
+    File local,
+    String destPath,
+    ProgressReporter report, {
+    String? precomputedSha256,
+  }) async {
     if (!await local.exists()) {
       throw FileSystemException('File không tồn tại — thử chọn lại', local.path);
     }
-    final sha = await _sha256Of(local, task);
+    final sha = (precomputedSha256 != null && precomputedSha256.isNotEmpty)
+        ? precomputedSha256
+        : await _sha256Of(local, task);
     final fileSize = await local.length();
     final entry = VaultEntry(
       messageId: 0,
@@ -884,7 +1063,7 @@ class VaultService {
     );
     channel.markUploadPath(destPath);
     try {
-      final messageId = await _sendAndAwaitDocument(
+      final messageId = await _sendDocumentWithBotPool(
         task: task,
         file: local,
         captionText: encodeCaption(entry),
@@ -902,24 +1081,50 @@ class VaultService {
   Future<int> _awaitUploadComplete(
     int tempMessageId,
     ProgressReporter report, {
+    TdSender? sender,
     required int totalBytes,
     required TransferTask task,
     required bool pending,
     required bool isPart,
     int? uploadFileId,
+    List<Map<String, dynamic>> initialUpdates = const [],
+    StreamSubscription<Map<String, dynamic>>? existingSub,
   }) async {
+    final activeSender = sender ?? td;
     final completer = Completer<int>();
     var realMessageId = 0;
-    final sub = td.updates.listen((u) {
+    var lastUploadedBytes = 0;
+    Timer? stallTimer;
+
+    void resetStallTimer() {
+      stallTimer?.cancel();
+      if (completer.isCompleted || transferStallTimeout <= Duration.zero) return;
+      stallTimer = Timer(transferStallTimeout, () {
+        if (!completer.isCompleted) {
+          completer.completeError(
+            TimeoutException('Upload stalled — không có tiến độ mới'),
+          );
+        }
+      });
+    }
+
+    void handleUpdate(Map<String, dynamic> u) {
+      if (completer.isCompleted) return;
       switch (u['@type']) {
         case 'updateFile':
-          final file = u['file'] as Map<String, dynamic>;
-          if (uploadFileId != null && _tdId(file['id']) != uploadFileId) break;
+          if (uploadFileId == null) break;
+          final file = u['file'] as Map<String, dynamic>?;
+          if (file == null || _tdId(file['id']) != uploadFileId) break;
           final remote = file['remote'] as Map<String, dynamic>? ?? const {};
           final size = (file['size'] as num?)?.toDouble() ?? totalBytes.toDouble();
           final up = (remote['uploaded_size'] as num?)?.toDouble() ?? 0;
+          final upInt = up.round();
+          if (upInt > lastUploadedBytes) {
+            lastUploadedBytes = upInt;
+            resetStallTimer();
+          }
           if (size > 0) {
-            report((up / size).clamp(0, 1), bytesDone: up.round(), bytesTotal: size.round());
+            report((up / size).clamp(0, 1), bytesDone: upInt, bytesTotal: size.round());
           }
         case 'updateMessageSendSucceeded':
           if (_tdId(u['old_message_id']) != tempMessageId || completer.isCompleted) break;
@@ -941,23 +1146,41 @@ class VaultService {
             }
           }
       }
-    });
+    }
+
+    late final StreamSubscription<Map<String, dynamic>> sub;
+    if (existingSub != null) {
+      sub = existingSub;
+      sub.onData(handleUpdate);
+    } else {
+      sub = activeSender.updates.listen(handleUpdate);
+    }
+    resetStallTimer();
+    for (final u in initialUpdates) {
+      handleUpdate(u);
+      if (completer.isCompleted) break;
+    }
+
     try {
       return await task.waitFor(completer.future).timeout(
         const Duration(minutes: 30),
         onTimeout: () => throw TimeoutException('Upload timeout — kiểm tra kết nối mạng'),
       );
     } finally {
+      stallTimer?.cancel();
       await sub.cancel();
       // sendMessage owns this upload. Only withdraw its temporary pending ID.
       if (task.status == TransferStatus.cancelled && pending &&
           realMessageId == 0 && tempMessageId > 0) {
-        await _stopTransfer({
-          '@type': 'deleteMessages',
-          'chat_id': chatId,
-          'message_ids': [tempMessageId],
-          'revoke': true,
-        });
+        await _stopTransfer(
+          {
+            '@type': 'deleteMessages',
+            'chat_id': chatId,
+            'message_ids': [tempMessageId],
+            'revoke': true,
+          },
+          sender: activeSender,
+        );
       }
     }
   }
@@ -1003,37 +1226,94 @@ class VaultService {
 
     task.throwIfCancelled();
     final completer = Completer<String>();
+    var sawActive = false;
+    var lastGot = 0;
+    Timer? stallTimer;
+
+    void resetStallTimer() {
+      stallTimer?.cancel();
+      if (completer.isCompleted || transferStallTimeout <= Duration.zero) return;
+      stallTimer = Timer(transferStallTimeout, () {
+        if (!completer.isCompleted) {
+          completer.completeError(
+            TimeoutException('Download stalled — không có tiến độ mới'),
+          );
+        }
+      });
+    }
+
     final sub = td.updates.listen((u) {
-      if (u['@type'] != 'updateFile') return;
-      final file = u['file'] as Map<String, dynamic>;
-      if (_tdId(file['id']) != fileId) return;
+      if (u['@type'] != 'updateFile' || completer.isCompleted) return;
+      final file = u['file'] as Map<String, dynamic>?;
+      if (file == null || _tdId(file['id']) != fileId) return;
       final local = file['local'] as Map<String, dynamic>? ?? const {};
       final size = (file['size'] as num?)?.toInt() ?? totalBytes;
       final got = (local['downloaded_size'] as num?)?.toInt() ?? 0;
+      if (got > lastGot) {
+        lastGot = got;
+        resetStallTimer();
+      }
       if (size > 0) {
         onProgress?.call(got, size);
       }
       if (local['is_downloading_completed'] == true) {
         final path = local['path'] as String?;
-        if (path != null && path.isNotEmpty && !completer.isCompleted) {
+        if (path != null && path.isNotEmpty) {
           completer.complete(path);
         }
+      } else if (local['is_downloading_active'] == true) {
+        sawActive = true;
+      } else if (local['is_downloading_active'] == false &&
+          (sawActive || local['can_be_downloaded'] == false)) {
+        completer.completeError(
+          Exception('Tải xuống bị gián đoạn bởi TDLib'),
+        );
       }
     });
     td.acquireDownload(fileId);
+    var completed = false;
+    var awaitedCompleter = false;
     try {
-      await task.waitFor(td.send({
-        '@type': 'downloadFile', 'file_id': fileId, 'priority': 1, 'synchronous': false,
+      final dlResp = await task.waitFor(td.send({
+        '@type': 'downloadFile', 'file_id': fileId, 'priority': 16, 'synchronous': false,
       }));
+      final dlLocal = dlResp['local'] as Map<String, dynamic>?;
+      if (dlLocal?['is_downloading_completed'] == true) {
+        final immediatePath = dlLocal?['path'] as String?;
+        if (immediatePath != null &&
+            immediatePath.isNotEmpty &&
+            await File(immediatePath).exists()) {
+          completed = true;
+          if (!completer.isCompleted) completer.complete(immediatePath);
+          onProgress?.call(totalBytes, totalBytes);
+          return (path: immediatePath, totalBytes: totalBytes);
+        }
+      }
+      if (dlLocal?['can_be_downloaded'] == false) {
+        throw Exception('Tải xuống bị gián đoạn bởi TDLib');
+      }
+      if (dlLocal?['is_downloading_active'] == true) {
+        sawActive = true;
+      }
+      final dlGot = (dlLocal?['downloaded_size'] as num?)?.toInt() ?? 0;
+      if (dlGot > lastGot) {
+        lastGot = dlGot;
+      }
+      resetStallTimer();
+      awaitedCompleter = true;
       final path = await task.waitFor(completer.future).timeout(
         const Duration(minutes: 30),
         onTimeout: () => throw TimeoutException('Download timeout'),
       );
+      completed = true;
       return (path: path, totalBytes: totalBytes);
     } finally {
+      if (!awaitedCompleter) {
+        completer.future.ignore();
+      }
+      stallTimer?.cancel();
       await sub.cancel();
-      if (td.releaseDownload(fileId) &&
-          task.status == TransferStatus.cancelled && !completer.isCompleted) {
+      if (td.releaseDownload(fileId) && !completed) {
         await _stopTransfer({
           '@type': 'cancelDownloadFile', 'file_id': fileId, 'only_if_pending': false,
         });

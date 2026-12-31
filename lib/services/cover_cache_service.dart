@@ -276,6 +276,18 @@ class CoverCacheService {
     return (fileId: fileId, ext: ext);
   }
 
+  Future<void> _cancelDownload(int fileId) async {
+    try {
+      await _td.send({
+        '@type': 'cancelDownloadFile',
+        'file_id': fileId,
+        'only_if_pending': false,
+      });
+    } catch (_) {
+      // Best-effort cleanup when a cover request times out or fails.
+    }
+  }
+
   Future<String?> _downloadCover(int chatId, int messageId) async {
     final msg = await _td
         .send({'@type': 'getMessage', 'chat_id': chatId, 'message_id': messageId})
@@ -284,6 +296,7 @@ class CoverCacheService {
     if (picked == null) return null;
 
     String? sourcePath;
+    var completed = false;
     _td.acquireDownload(picked.fileId);
     try {
       final dl = await _td.send({
@@ -299,8 +312,11 @@ class CoverCacheService {
       } else {
         sourcePath = await _waitForDownload(picked.fileId);
       }
+      completed = sourcePath != null && sourcePath.isNotEmpty;
     } finally {
-      _td.releaseDownload(picked.fileId);
+      if (_td.releaseDownload(picked.fileId) && !completed) {
+        unawaited(_cancelDownload(picked.fileId));
+      }
     }
 
     if (_disposed ||

@@ -294,12 +294,12 @@ void main() {
     expect(index['/100abc/'], ['tag4']);
   });
 
-  test('maxConcurrentTransfers defaults to 2 and persists clamped 1..5', () async {
+  test('maxConcurrentTransfers defaults to 2 and persists clamped 1..20', () async {
     expect(await db.getMaxConcurrentTransfers(), 2);
     await db.setMaxConcurrentTransfers(4);
     expect(await db.getMaxConcurrentTransfers(), 4);
     await db.setMaxConcurrentTransfers(99);
-    expect(await db.getMaxConcurrentTransfers(), 5);
+    expect(await db.getMaxConcurrentTransfers(), 20);
     await db.setMaxConcurrentTransfers(0);
     expect(await db.getMaxConcurrentTransfers(), 1);
   });
@@ -538,5 +538,13 @@ void main() {
     ));
     await db.clearSyncCheckpoint();
     expect(await db.getSyncCheckpoint(), isNull);
+  });
+
+  test('getLocalPath returns local_path for messageId or null when absent', () async {
+    expect(await db.getLocalPath(999), isNull);
+    await db.upsert(f(42, '/docs/a.pdf'));
+    expect(await db.getLocalPath(42), isNull);
+    await db.setLocalPath(42, '/tmp/a.pdf');
+    expect(await db.getLocalPath(42), '/tmp/a.pdf');
   });
 }

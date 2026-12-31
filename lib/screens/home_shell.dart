@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
-import 'package:crypto/crypto.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -319,6 +318,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           chatId,
           session.queue,
           legacyTdApi: session.boot.legacyTdApi,
+          botUploadPool: session.botUploadPool,
         );
         if (!mounted || gen != _switchGeneration) return;
         if (owned == null) {
@@ -439,6 +439,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         active.chatId,
         session.queue,
         legacyTdApi: session.boot.legacyTdApi,
+        botUploadPool: session.botUploadPool,
       );
     }
     return session.vault;
@@ -541,9 +542,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         if (vault == null) return;
         final shouldEncrypt =
             decision.encrypt && _isUnencryptedVideoName(dest);
+        String? fileSha;
         if (!shouldEncrypt) {
-          final digest = await sha256.bind(File(local).openRead()).first;
-          final dup = await vault.checkDuplicate(digest.toString());
+          fileSha = await computeFileSha256(local);
+          final dup = await vault.checkDuplicate(fileSha);
           if (dup != null) {
             if (!mounted) {
               unawaited(cleanupStagedFile(local));
@@ -585,7 +587,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             masterSecret: masterSecret,
           );
         } else {
-          activeVault.enqueueUpload(File(local), dest);
+          activeVault.enqueueUpload(
+            File(local),
+            dest,
+            precomputedSha256: fileSha,
+          );
         }
         queued++;
       }
@@ -893,6 +899,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       chatId,
       session.queue,
       legacyTdApi: session.boot.legacyTdApi,
+      botUploadPool: session.botUploadPool,
     );
     if (sharedVault == null) return;
     await _saveFileFrom(e, vault: sharedVault);
@@ -1362,6 +1369,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       chatId,
       session.queue,
       legacyTdApi: session.boot.legacyTdApi,
+      botUploadPool: session.botUploadPool,
     );
     final sharedDb = _sharedVaultManager.dbFor(chatId);
     if (sharedVault == null || sharedDb == null) return;

@@ -91,13 +91,34 @@ class TransferTaskTile extends StatelessWidget {
                 backgroundColor: bg,
                 foregroundColor: fg,
               ),
-              title: Text(
-                task.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
+              title: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      task.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (task.kind == TransferKind.upload &&
+                      ((task.uploaderType == 'bot' &&
+                              task.uploaderLabel != null &&
+                              task.uploaderLabel!.isNotEmpty) ||
+                          task.uploaderType == 'account')) ...[
+                    const SizedBox(width: 6),
+                    _UploaderPill(
+                      isBot: task.uploaderType == 'bot',
+                      label: task.uploaderType == 'bot'
+                          ? task.uploaderLabel!
+                          : (task.uploaderLabel?.isNotEmpty == true
+                              ? task.uploaderLabel!
+                              : settings.t('upload_uploader_main_account')),
+                    ),
+                  ],
+                ],
               ),
               subtitle: _subtitle(theme, cs, task, stats, fraction),
               trailing: _trailing(vault, task),
@@ -209,5 +230,58 @@ class TransferTaskTile extends StatelessWidget {
           style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
         );
     }
+  }
+}
+
+class _UploaderPill extends StatelessWidget {
+  final bool isBot;
+  final String label;
+
+  const _UploaderPill({
+    required this.isBot,
+    required this.label,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final fg = isBot ? cs.primary : cs.onSurfaceVariant;
+    final bg = isBot
+        ? cs.primary.withValues(alpha: 0.12)
+        : cs.surfaceContainerHighest.withValues(alpha: 0.7);
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 130),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              isBot ? Icons.smart_toy_outlined : Icons.person_outline_rounded,
+              size: 11,
+              color: fg,
+            ),
+            const SizedBox(width: 3),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  fontSize: 10.5,
+                  color: fg,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }

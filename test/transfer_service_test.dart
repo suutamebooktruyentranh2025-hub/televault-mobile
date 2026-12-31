@@ -403,5 +403,127 @@ void main() {
       await fBlk2;
       q.dispose();
     });
+
+    test('independentDirections allows downloads to run while uploads occupy all upload slots', () async {
+      final q = TransferQueue(maxConcurrent: 2, independentDirections: true);
+      addTearDown(q.dispose);
+      final gate = Completer<void>();
+      final u1 = q.add(TransferTask(
+        id: 'u1',
+        kind: TransferKind.upload,
+        label: 'u1',
+        run: (_) => gate.future,
+      ));
+      final u2 = q.add(TransferTask(
+        id: 'u2',
+        kind: TransferKind.upload,
+        label: 'u2',
+        run: (_) => gate.future,
+      ));
+      var downloadDone = false;
+      final d1 = q.add(TransferTask(
+        id: 'd1',
+        kind: TransferKind.download,
+        label: 'd1',
+        run: (_) async {
+          downloadDone = true;
+        },
+      ));
+      await d1.timeout(const Duration(seconds: 1));
+      expect(downloadDone, isTrue);
+      gate.complete();
+      await Future.wait([u1, u2]).timeout(const Duration(seconds: 1));
+    });
+
+    test('independentDirections enforces maxConcurrent per direction', () async {
+      final q = TransferQueue(maxConcurrent: 2, independentDirections: true);
+      addTearDown(q.dispose);
+      var upRun = 0, upPeak = 0;
+      var dlRun = 0, dlPeak = 0;
+      var allRun = 0, allPeak = 0;
+      final futures = <Future<void>>[];
+      for (var i = 0; i < 4; i++) {
+        futures.add(q.add(TransferTask(
+          id: 'u$i',
+          kind: TransferKind.upload,
+          label: 'u$i',
+          run: (_) async {
+            upRun++;
+            allRun++;
+            if (upRun > upPeak) upPeak = upRun;
+            if (allRun > allPeak) allPeak = allRun;
+            await Future<void>.delayed(const Duration(milliseconds: 30));
+            upRun--;
+            allRun--;
+          },
+        )));
+        futures.add(q.add(TransferTask(
+          id: 'd$i',
+          kind: TransferKind.download,
+          label: 'd$i',
+          run: (_) async {
+            dlRun++;
+            allRun++;
+            if (dlRun > dlPeak) dlPeak = dlRun;
+            if (allRun > allPeak) allPeak = allRun;
+            await Future<void>.delayed(const Duration(milliseconds: 30));
+            dlRun--;
+            allRun--;
+          },
+        )));
+      }
+      await Future.wait(futures);
+      expect(upPeak, 2);
+      expect(dlPeak, 2);
+      expect(allPeak, 4);
+    });
+
+    test('progress tracker resets speed to zero after stall without advancing bytes', () async {
+      final q = TransferQueue(maxConcurrent: 1);
+      addTearDown(q.dispose);
+      final task = TransferTask(
+        id: 'stall-speed',
+        kind: TransferKind.download,
+        label: 'stall-speed',
+        totalBytes: 1000,
+        run: (report) async {
+          report(0.0, bytesDone: 0, bytesTotal: 1000);
+          await Future<void>.delayed(const Duration(milliseconds: 280));
+          report(0.5, bytesDone: 500, bytesTotal: 1000);
+          await Future<void>.delayed(const Duration(milliseconds: 3050));
+          report(0.5, bytesDone: 500, bytesTotal: 1000);
+        },
+      );
+      final speeds = <double>[];
+      task.stats.listen((s) => speeds.add(s.bytesPerSecond));
+      await q.add(task);
+      expect(speeds.any((v) => v > 0), isTrue);
+      expect(speeds.last, 0);
+    });
+
+    test('queue aggregate speed returns zero when a running task is silent for >= 3s', () async {
+      final q = TransferQueue(maxConcurrent: 1);
+      addTearDown(q.dispose);
+      final gate = Completer<void>();
+      final task = TransferTask(
+        id: 'silent',
+        kind: TransferKind.download,
+        label: 'silent',
+        totalBytes: 1000,
+        run: (report) async {
+          report(0.0, bytesDone: 0, bytesTotal: 1000);
+          await Future<void>.delayed(const Duration(milliseconds: 280));
+          report(0.5, bytesDone: 500, bytesTotal: 1000);
+          await gate.future;
+        },
+      );
+      final done = q.add(task);
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      expect(q.downloadBytesPerSecond, greaterThan(0));
+      task.lastProgressAt = DateTime.now().subtract(const Duration(seconds: 4));
+      expect(q.downloadBytesPerSecond, 0);
+      gate.complete();
+      await done;
+    });
   });
 }

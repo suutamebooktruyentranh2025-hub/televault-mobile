@@ -49,6 +49,11 @@ class _ProgressTracker {
         _lastAt = now;
         _lastBytes = bytesDone;
       }
+    } else if (_lastAt != null &&
+        bytesDone == _lastBytes &&
+        now.difference(_lastAt!).inMilliseconds >= 3000) {
+      _emaSpeed = 0;
+      _lastAt = now;
     } else if (_lastAt == null) {
       _lastAt = now;
       _lastBytes = bytesDone;
@@ -138,7 +143,10 @@ class TransferTask {
   Stream<double> get progress => _progress.stream;
   Stream<TransferProgressInfo> get stats => _stats.stream;
   double lastProgress = 0;
+  DateTime? lastProgressAt;
   TransferProgressInfo lastStats = TransferProgressInfo.empty;
+  String? uploaderLabel;
+  String? uploaderType;
 
   TransferTask({
     required this.id,
@@ -159,6 +167,7 @@ class TransferTask {
   void _report(double f, {int? bytesDone, int? bytesTotal}) {
     if (_disposed || status != TransferStatus.running) return;
     lastProgress = f;
+    lastProgressAt = DateTime.now();
     if (!_progress.isClosed) _progress.add(f);
     final total = bytesTotal ?? totalBytes ?? 0;
     final done = bytesDone ?? (total > 0 ? (total * f).round() : 0);
@@ -171,7 +180,10 @@ class TransferTask {
   void resetForRetry() {
     error = null;
     lastProgress = 0;
+    lastProgressAt = null;
     lastStats = TransferProgressInfo.empty;
+    uploaderLabel = null;
+    uploaderType = null;
     _tracker.reset();
   }
 
@@ -185,6 +197,7 @@ class TransferTask {
 
 class TransferQueue {
   int maxConcurrent;
+  final bool independentDirections;
   final Duration baseBackoff;
   final int maxAttempts;
   final Duration Function(int seconds)? floodDelayOverride;
@@ -193,6 +206,7 @@ class TransferQueue {
   final _waiting = <(TransferTask, Completer<void>)>[];
   final _activeCompleters = <Completer<void>>{};
   final _pausedKinds = <TransferKind>{};
+  final _runningByKind = <TransferKind, int>{};
   DateTime? _floodWaitUntil;
   Timer? _floodTimer;
   final tasks = <TransferTask>[];
@@ -204,6 +218,7 @@ class TransferQueue {
 
   TransferQueue({
     this.maxConcurrent = 2,
+    this.independentDirections = false,
     this.baseBackoff = const Duration(seconds: 2),
     this.maxAttempts = 3,
     this.floodDelayOverride,
@@ -221,13 +236,27 @@ class TransferQueue {
     return rem.isNegative || rem == Duration.zero ? null : rem;
   }
 
-  double get uploadBytesPerSecond => tasks
-      .where((t) => t.kind == TransferKind.upload && t.status == TransferStatus.running)
-      .fold<double>(0, (sum, t) => sum + t.lastStats.bytesPerSecond);
+  double _activeSpeedFor(TransferTask task, DateTime now) {
+    final lastAt = task.lastProgressAt;
+    if (lastAt == null || now.difference(lastAt).inMilliseconds >= 3000) {
+      return 0;
+    }
+    return task.lastStats.bytesPerSecond;
+  }
 
-  double get downloadBytesPerSecond => tasks
-      .where((t) => t.kind == TransferKind.download && t.status == TransferStatus.running)
-      .fold<double>(0, (sum, t) => sum + t.lastStats.bytesPerSecond);
+  double get uploadBytesPerSecond {
+    final now = DateTime.now();
+    return tasks
+        .where((t) => t.kind == TransferKind.upload && t.status == TransferStatus.running)
+        .fold<double>(0, (sum, t) => sum + _activeSpeedFor(t, now));
+  }
+
+  double get downloadBytesPerSecond {
+    final now = DateTime.now();
+    return tasks
+        .where((t) => t.kind == TransferKind.download && t.status == TransferStatus.running)
+        .fold<double>(0, (sum, t) => sum + _activeSpeedFor(t, now));
+  }
 
   bool get hasActiveTasks => tasks.any(
         (t) => t.status == TransferStatus.queued || t.status == TransferStatus.running,
@@ -488,6 +517,7 @@ class TransferQueue {
   void reset() {
     _epoch++;
     _running = 0;
+    _runningByKind.clear();
     _pausedKinds.clear();
     _clearFloodWait();
     while (_waiting.isNotEmpty) {
@@ -523,6 +553,10 @@ class TransferQueue {
     changes.close();
   }
 
+  void notifyTaskChanged(TransferTask task) {
+    if (!_disposed) _notify(task);
+  }
+
   void _notify(TransferTask task) {
     if (!changes.isClosed) changes.add(null);
     task.onStatusChange?.call(task);
@@ -531,18 +565,23 @@ class TransferQueue {
 
   void _pump() {
     if (_disposed) return;
-    while (_running < maxConcurrent && _waiting.isNotEmpty) {
-      // Find next runnable queued task whose direction is not paused.
+    while (_waiting.isNotEmpty) {
+      if (!independentDirections && _running >= maxConcurrent) break;
+      // Find next runnable queued task whose direction is not paused (and has
+      // an available slot when directions run independently).
       final nextIdx = _waiting.indexWhere(
         (item) =>
             item.$1.status == TransferStatus.queued &&
-            !_pausedKinds.contains(item.$1.kind),
+            !_pausedKinds.contains(item.$1.kind) &&
+            (!independentDirections ||
+                (_runningByKind[item.$1.kind] ?? 0) < maxConcurrent),
       );
       if (nextIdx == -1) break;
 
       final (task, completer) = _waiting.removeAt(nextIdx);
       final taskEpoch = _epoch;
       _running++;
+      _runningByKind[task.kind] = (_runningByKind[task.kind] ?? 0) + 1;
       _activeCompleters.add(completer);
       _execute(task, taskEpoch).whenComplete(() {
         _activeCompleters.remove(completer);
@@ -552,6 +591,12 @@ class TransferQueue {
           return;
         }
         _running--;
+        final kindCount = (_runningByKind[task.kind] ?? 1) - 1;
+        if (kindCount <= 0) {
+          _runningByKind.remove(task.kind);
+        } else {
+          _runningByKind[task.kind] = kindCount;
+        }
         if (!_disposed) {
           if (task.status != TransferStatus.cancelled) _notify(task);
           _pump();
