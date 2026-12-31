@@ -15,6 +15,7 @@ class TelegramVideoSource {
     required this.resolve,
     required this.size,
     required List<VaultFilePart> parts,
+    this.previewBudget,
     this.cacheBudget = 64 * 1024 * 1024,
   }) : _parts = [...parts]..sort((a, b) => a.offset.compareTo(b.offset)) {
     var end = 0;
@@ -33,6 +34,17 @@ class TelegramVideoSource {
   final Future<int> Function(int messageId) resolve;
   final int size;
   final int cacheBudget;
+  final int? previewBudget;
+  int _requestedBytes = 0;
+
+  int _reserve(int wanted) {
+    final remaining = previewBudget! - _requestedBytes;
+    if (remaining <= 0) throw StateError('Thumbnail byte limit reached');
+    final count = min(wanted, min(remaining, 512 * 1024));
+    _requestedBytes += count;
+    return count;
+  }
+
   final List<VaultFilePart> _parts;
   final _ids = <int, Future<int>>{};
   final _files = <int, _Window>{};
@@ -69,6 +81,7 @@ class TelegramVideoSource {
         length,
         part.size,
         windowSize,
+        previewBudget == null ? null : _reserve,
         closed,
       );
       if (closed()) throw StateError('Closed video');
@@ -136,10 +149,11 @@ class _Window {
     int length,
     int size,
     int windowSize,
+    int Function(int)? reserve,
     bool Function() closed,
   ) {
     final next = _tail.then(
-      (_) => _read(start, length, size, windowSize, closed),
+      (_) => _read(start, length, size, windowSize, reserve, closed),
     );
     _tail = next.then<void>((_) {}, onError: (Object _) {});
     return next;
@@ -150,6 +164,7 @@ class _Window {
     int length,
     int size,
     int windowSize,
+    int Function(int)? reserve,
     bool Function() closed,
   ) async {
     final output = BytesBuilder(copy: false);
@@ -227,17 +242,23 @@ class _Window {
         if (!complete && local['can_be_downloaded'] == false) {
           throw StateError('Video unavailable');
         }
+        // The thumbnail decoder must never redirect a foreground stream.
+        if (reserve != null && (users > 1 || td.hasFullDownload(id))) {
+          throw StateError('Video is already in use');
+        }
         if (!td.hasFullDownload(id) &&
             prefix == 0 &&
             (!_requested ||
                 offset < _start ||
                 offset >= _end ||
                 local['is_downloading_active'] == false)) {
+          final wanted = min(size - offset, windowSize);
+          final amount = reserve?.call(wanted) ?? wanted;
           _start = offset;
-          _end = min(offset + windowSize, size);
+          _end = offset + amount;
           _requested = true;
           final response = await _send('downloadFile', {
-            'priority': 24,
+            'priority': reserve == null ? 24 : 1,
             'offset': offset,
             'limit': _end - offset,
             'synchronous': false,

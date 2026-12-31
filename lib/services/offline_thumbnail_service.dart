@@ -7,17 +7,22 @@ import 'dart:ui' as ui;
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path/path.dart' as p;
 
 import '../models/offline_file_record.dart';
+import '../models/vault_entry.dart';
 import '../utils/file_viewer_kind.dart';
 import 'crypto/encrypted_video_proxy_server.dart';
 import 'crypto/tvenc_format.dart';
 import 'crypto/tvenc_key_service.dart';
 import 'readers/cbz_book.dart';
+import 'telegram/td_client.dart';
+import 'telegram/video_preview.dart';
+import 'video_thumbnail_jpeg.dart';
 
 /// Captures a single thumbnail frame (JPEG bytes) from [mediaUri].
 typedef VideoFrameCapturer = Future<Uint8List?> Function(String mediaUri);
@@ -38,9 +43,11 @@ class OfflineThumbnailService extends ChangeNotifier {
     required String thumbRootDir,
     required TvencKeyService keyService,
     VideoFrameCapturer? frameCapturer,
+    this.td,
+    this.imageCache,
   })  : _thumbRootDir = thumbRootDir,
         _keyService = keyService,
-        _frameCapturer = frameCapturer ?? _defaultMediaKitCapturer {
+        _frameCapturer = frameCapturer ?? captureVideoFrame {
     _keyService.sessionRevision.addListener(_handleSessionChanged);
     unawaited(_syncUnlockState());
   }
@@ -72,6 +79,10 @@ class OfflineThumbnailService extends ChangeNotifier {
     }
   }
 
+  final TdSender? td;
+  final ImageCache? imageCache;
+  VideoPreview? _activePreview;
+  EncryptedVideoSession? _localPreview;
   final String _thumbRootDir;
   final TvencKeyService _keyService;
   final VideoFrameCapturer _frameCapturer;
@@ -79,20 +90,34 @@ class OfflineThumbnailService extends ChangeNotifier {
   final Map<String, Uint8List> _ramPlain = <String, Uint8List>{};
   final Map<String, Uint8List> _ramEncrypted = <String, Uint8List>{};
   final Set<String> _retriedBlackKeys = <String>{};
-  final _inFlight =
-      <String, ({bool playback, int? revision, Future<Uint8List?> result})>{};
+  final _inFlight = <String, ({
+    bool playback,
+    int? revision,
+    List<bool Function()> viewers,
+    Future<Uint8List?> result,
+  })>{};
   Future<void> _serialQueue = Future<void>.value();
 
   bool _isVaultUnlocked = false;
   bool _disposed = false;
 
   /// Whether the vault is currently unlocked for encrypted thumbnail display.
-  bool get isVaultUnlocked => _isVaultUnlocked;
+  bool get isVaultUnlocked => !_disposed && _isVaultUnlocked && !_keyService.isDeviceLocked;
 
   static String _keyOf(int chatId, int messageId) => '${chatId}_$messageId';
 
   void _handleSessionChanged() {
     if (_disposed) return;
+    // Revoke access synchronously, before any asynchronous storage checks.
+    unawaited(_localPreview?.dispose());
+    if (_activePreview?.entry.isEncrypted == true) {
+      unawaited(_activePreview?.dispose());
+    }
+    if (_isVaultUnlocked || _ramEncrypted.isNotEmpty) {
+      _isVaultUnlocked = false;
+      _clearEncryptedRam();
+      notifyListeners();
+    }
     unawaited(_syncUnlockState());
   }
 
@@ -130,8 +155,22 @@ class OfflineThumbnailService extends ChangeNotifier {
     }
   }
 
+  // A long scroll must not retain a frame for every video in the vault.
+  void _rememberVideo(String key, Uint8List bytes, {required bool encrypted}) {
+    final cache = encrypted ? _ramEncrypted : _ramPlain;
+    cache[key] = bytes;
+    while (cache.length > 128) {
+      final oldest = cache.remove(cache.keys.first)!;
+      if (encrypted) {
+        imageCache?.evict(MemoryImage(oldest));
+        _zeroBytes(oldest);
+      }
+    }
+  }
+
   void _clearEncryptedRam() {
     for (final bytes in _ramEncrypted.values) {
+      imageCache?.evict(MemoryImage(bytes));
       _zeroBytes(bytes);
     }
     _ramEncrypted.clear();
@@ -146,7 +185,7 @@ class OfflineThumbnailService extends ChangeNotifier {
   }) {
     final key = _keyOf(file.chatId, file.messageId);
     if (file.isEncrypted) {
-      if (!isVaultUnlocked) return null;
+      if (!isVaultUnlocked || !this.isVaultUnlocked) return null;
       return _ramEncrypted[key];
     }
     return _ramPlain[key];
@@ -161,7 +200,7 @@ class OfflineThumbnailService extends ChangeNotifier {
   }) {
     final key = _keyOf(chatId, messageId);
     if (isEncrypted) {
-      if (!_isVaultUnlocked) return null;
+      if (!isVaultUnlocked) return null;
       return _ramEncrypted[key];
     }
     return _ramPlain[key];
@@ -179,24 +218,21 @@ class OfflineThumbnailService extends ChangeNotifier {
     );
   }
 
-  /// Requests a privacy-safe thumbnail for a locally cached vault entry.
-  ///
-  /// Never generates or decrypts encrypted thumbnails while locked.
-  Future<Uint8List?> requestEntryThumbnail({
-    required int chatId,
-    required int messageId,
-    required String localPath,
-    required bool isEncrypted,
-    bool isComic = false,
-  }) {
-    if (isEncrypted && !_isVaultUnlocked) {
+  /// A missing or evicted local file may be previewed from Telegram.
+  Future<Uint8List?> requestVaultThumbnail(
+    int chatId, VaultEntry entry, {bool Function()? visible}
+  ) {
+    if (_disposed || chatId == 0 || entry.messageId <= 0 ||
+        (entry.isEncrypted ? !isVaultUnlocked : !isStreamableVideo(entry.name))) {
       return Future.value(null);
     }
+    final path = entry.localPath;
     return _enqueue(
-      key: _keyOf(chatId, messageId),
-      source: File(localPath),
-      isEncrypted: isEncrypted,
-      isComic: isComic,
+      key: _keyOf(chatId, entry.messageId),
+      source: path == null || path.isEmpty ? null : File(path),
+      isEncrypted: entry.isEncrypted,
+      visible: visible,
+      preview: td == null ? null : VideoPreview(td!, chatId, entry),
     );
   }
 
@@ -218,18 +254,23 @@ class OfflineThumbnailService extends ChangeNotifier {
 
   Future<Uint8List?> _enqueue({
     required String key,
-    required File source,
+    required File? source,
+    VideoPreview? preview,
+    bool Function()? visible,
     required bool isEncrypted,
     bool isComic = false,
     PlaybackFrameCapturer? capture,
   }) async {
     final revision = isEncrypted ? _keyService.sessionRevision.value : null;
-    // Only Downloads requests in the same session are interchangeable.
-    // Each player has its own lifetime and may need to retry a cancelled shot.
+    // A List/Grid handoff can have two subscribers for the same image.
+    // Keep the job alive while any tile still needs it.
+    final viewer = visible ?? () => true;
     while (true) {
       final active = _inFlight[key];
       if (active == null) break;
-      if (capture == null && !active.playback && active.revision == revision) {
+      if (capture == null && !active.playback && active.revision == revision &&
+          active.viewers.any((check) => check())) {
+        active.viewers.add(viewer);
         return active.result;
       }
       await active.result;
@@ -237,30 +278,43 @@ class OfflineThumbnailService extends ChangeNotifier {
 
     // Serialize background decoders. Waiting on an already playing video
     // should only delay requests for that same video.
+    final viewers = [viewer];
+    bool wanted() => !_disposed && viewers.any((check) => check());
     final ready = capture == null ? _serialQueue : Future<void>.value();
     final pending = ready.then<Uint8List?>((_) async {
       try {
-        if (_disposed || !source.existsSync()) return null;
+        if (!wanted()) return null;
+        final local = source != null && source.existsSync() ? source : null;
+        if (local == null && preview == null) return null;
+        final remote = local == null ? preview : null;
+        if (remote != null) {
+          remote.visible = wanted;
+          _activePreview = remote;
+        }
         if (revision != null) {
           if (revision != _keyService.sessionRevision.value) return null;
           return await _loadOrGenerateEncryptedVideo(
-            source,
+            local,
             key,
             capture,
             revision,
+            remote,
           );
         }
         final cached = _ramPlain[key];
         if (cached != null) return cached;
-        if (isComic) return await _loadOrGenerateCbz(source, key);
-        return await _loadOrGeneratePlainVideo(source, key, capture);
+        if (isComic) return await _loadOrGenerateCbz(local!, key);
+        return await _loadOrGeneratePlainVideo(local, key, capture, remote);
       } catch (_) {
         return null;
       } finally {
+        if (_activePreview == preview) _activePreview = null;
         _inFlight.remove(key);
+        await preview?.dispose();
       }
     });
     _inFlight[key] = (
+      viewers: viewers,
       playback: capture != null,
       revision: revision,
       result: pending,
@@ -341,10 +395,11 @@ class OfflineThumbnailService extends ChangeNotifier {
   }
 
   Future<Uint8List?> _loadOrGenerateEncryptedVideo(
-    File offlineFile,
+    File? offlineFile,
     String key,
     PlaybackFrameCapturer? capture,
     int revision,
+    VideoPreview? remote,
   ) async {
     bool sessionChanged() =>
         _disposed || revision != _keyService.sessionRevision.value;
@@ -360,23 +415,29 @@ class OfflineThumbnailService extends ChangeNotifier {
     if (cachedRam != null) return cachedRam;
 
     TvencHeader header;
-    final raf = await offlineFile.open();
-    try {
-      header = await TvencCipher.readHeader(raf);
-    } finally {
-      await raf.close();
+    if (remote != null) {
+      header = await TvencCipher.readHeaderFrom(remote.read);
+    } else {
+      final raf = await offlineFile!.open();
+      try {
+        header = await TvencCipher.readHeader(raf);
+      } finally {
+        await raf.close();
+      }
     }
-
+    if (sessionChanged()) return null;
     final derived = await _keyService.tryResolveFileKeyForHeader(header);
     if (derived == null) return null;
 
     final thumbFile = File(p.join(_thumbRootDir, '$key.tvthumb'));
     Uint8List? thumbKey;
     try {
+      if (sessionChanged()) return null;
       thumbKey = await _deriveThumbKey(derived.aesKeyBytes);
 
       if (thumbFile.existsSync()) {
         final encryptedBytes = await thumbFile.readAsBytes();
+        if (sessionChanged()) return null;
         final plain = await _decryptThumb(encryptedBytes, thumbKey);
         if (plain != null) {
           final valid = await _isImage(plain);
@@ -387,7 +448,7 @@ class OfflineThumbnailService extends ChangeNotifier {
               !staleBlack &&
               await _keyService.isUnlocked() &&
               !sessionChanged()) {
-            _ramEncrypted[key] = plain;
+            _rememberVideo(key, plain, encrypted: true);
             notifyListeners();
             return plain;
           }
@@ -398,7 +459,9 @@ class OfflineThumbnailService extends ChangeNotifier {
       if (sessionChanged()) return null;
       final captured = capture != null
           ? await capture()
-          : await _captureEncryptedFrame(offlineFile, derived.aesKeyBytes);
+          : remote != null
+              ? await remote.capture(_frameCapturer, key: derived.aesKeyBytes)
+              : await _captureEncryptedFrame(offlineFile!, derived.aesKeyBytes, revision);
       if (captured == null || !await _isImage(captured)) return null;
       if (!await _keyService.isUnlocked() || sessionChanged()) return null;
 
@@ -407,7 +470,7 @@ class OfflineThumbnailService extends ChangeNotifier {
       await _writeAtomic(thumbFile, sealed);
 
       if (await _keyService.isUnlocked() && !sessionChanged()) {
-        _ramEncrypted[key] = Uint8List.fromList(captured);
+        _rememberVideo(key, Uint8List.fromList(captured), encrypted: true);
         notifyListeners();
         return _ramEncrypted[key];
       }
@@ -418,22 +481,26 @@ class OfflineThumbnailService extends ChangeNotifier {
     }
   }
 
-  Future<Uint8List?> _captureEncryptedFrame(File file, Uint8List key) async {
+  Future<Uint8List?> _captureEncryptedFrame(File file, Uint8List key, int revision) async {
     final session = await EncryptedVideoProxyServer.startSession(
       encryptedFile: file,
       fileAesKey: key,
     );
     try {
+      if (_disposed || revision != _keyService.sessionRevision.value) return null;
+      _localPreview = session;
       return await _frameCapturer(session.streamUri.toString());
     } finally {
+      _localPreview = null;
       await session.dispose();
     }
   }
 
   Future<Uint8List?> _loadOrGeneratePlainVideo(
-    File offlineFile,
+    File? offlineFile,
     String key,
     PlaybackFrameCapturer? capture,
+    VideoPreview? remote,
   ) async {
     final thumbFile = File(p.join(_thumbRootDir, '$key.jpg'));
     if (thumbFile.existsSync()) {
@@ -442,20 +509,31 @@ class OfflineThumbnailService extends ChangeNotifier {
       final staleBlack =
           valid && await isMostlyBlackImage(bytes) && _retriedBlackKeys.add(key);
       if (valid && !staleBlack && !_disposed) {
-        _ramPlain[key] = bytes;
+        _rememberVideo(key, bytes, encrypted: false);
         notifyListeners();
         return bytes;
       }
     }
 
     if (_disposed) return null;
-    final captured = capture != null
-        ? await capture()
-        : await _frameCapturer('file://${offlineFile.path}');
+    Uint8List? captured;
+    if (remote != null) {
+      try {
+        final telegram = await remote.telegramThumbnail();
+        if (telegram != null && await _isImage(telegram)) captured = telegram;
+      } catch (_) {
+        // Older documents and evicted Telegram thumbnails may have no image.
+      }
+      if (!_disposed) captured ??= await remote.capture(_frameCapturer);
+    } else {
+      captured = capture != null
+          ? await capture()
+          : await _frameCapturer(offlineFile!.uri.toString());
+    }
     if (captured == null || !await _isImage(captured) || _disposed) return null;
     await _writeAtomic(thumbFile, captured);
     if (_disposed) return null;
-    _ramPlain[key] = captured;
+    _rememberVideo(key, captured, encrypted: false);
     notifyListeners();
     return captured;
   }
@@ -489,7 +567,10 @@ class OfflineThumbnailService extends ChangeNotifier {
   Future<void> removeThumbnail(int chatId, int messageId) async {
     final key = _keyOf(chatId, messageId);
     final enc = _ramEncrypted.remove(key);
-    if (enc != null) _zeroBytes(enc);
+    if (enc != null) {
+      imageCache?.evict(MemoryImage(enc));
+      _zeroBytes(enc);
+    }
     _ramPlain.remove(key);
 
     for (final ext in const ['.tvthumb', '.jpg', '.cbz.thumb']) {
@@ -519,6 +600,8 @@ class OfflineThumbnailService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    unawaited(_activePreview?.dispose());
+    unawaited(_localPreview?.dispose());
     _keyService.sessionRevision.removeListener(_handleSessionChanged);
     _clearEncryptedRam();
     _ramPlain.clear();
@@ -611,7 +694,7 @@ class OfflineThumbnailService extends ChangeNotifier {
     }
   }
 
-  static Future<Uint8List?> _defaultMediaKitCapturer(String mediaUri) async {
+  static Future<Uint8List?> captureVideoFrame(String mediaUri) async {
     if (!kIsWeb && Platform.isAndroid) {
       final nativeBytes = await tryExtractNativeVideoThumbnail(mediaUri);
       if (nativeBytes != null && nativeBytes.isNotEmpty) {
@@ -672,7 +755,9 @@ class OfflineThumbnailService extends ChangeNotifier {
       if (kDebugMode && (shot == null || shot.isEmpty)) {
         debugPrint('[OfflineThumb] headless capture returned empty bytes');
       }
-      return shot;
+      // Desktop and iOS screenshots may be full-resolution frames.
+      if (shot == null || shot.isEmpty) return null;
+      return (await compute(videoThumbnailJpeg, shot))?.bytes;
     } catch (e) {
       if (kDebugMode) {
         debugPrint('[OfflineThumb] headless capture failed: ${e.runtimeType}');

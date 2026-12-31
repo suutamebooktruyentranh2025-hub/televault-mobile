@@ -9,6 +9,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:televault/models/offline_file_record.dart';
+import 'package:televault/models/vault_entry.dart';
+import 'helpers/scripted_td.dart';
 import 'package:televault/services/app_secure_storage.dart';
 import 'package:televault/services/crypto/encrypted_video_proxy_server.dart';
 import 'package:televault/services/crypto/tvenc_format.dart';
@@ -129,6 +131,299 @@ void main() {
       downloadedAt: DateTime.utc(2026, 12, 29),
     );
   }
+
+  test(
+    'remote plain video prefers Telegram thumbnail and reuses disk cache',
+    () async {
+      final td = ScriptedTd();
+      final thumb = await File(
+        '${tempDir.path}/remote.jpg',
+      ).writeAsBytes(_kSampleJpeg);
+      td.responses['getMessage'] = [
+        {
+          'content': {
+            '@type': 'messageDocument',
+            'document': {
+              'document': {'id': 10},
+              'thumbnail': {
+                'file': {'id': 99},
+              },
+            },
+          },
+        },
+      ];
+      td.responses['downloadFile'] = [
+        {
+          'local': {'is_downloading_completed': true, 'path': thumb.path},
+        },
+      ];
+      final entry = VaultEntry(
+        messageId: 10,
+        path: '/movie.mp4',
+        size: 1000000,
+        sha256: '',
+        mtime: DateTime.utc(2026),
+      );
+      var captures = 0;
+      for (var i = 0; i < 2; i++) {
+        final service = OfflineThumbnailService(
+          thumbRootDir: thumbDir.path,
+          keyService: keyService,
+          td: td,
+          frameCapturer: (_) async {
+            captures++;
+            return null;
+          },
+        );
+        expect(
+          await service.requestVaultThumbnail(chatId, entry),
+          _kSampleJpeg,
+        );
+        service.dispose();
+      }
+      expect(captures, 0);
+      expect(
+        td.sent.where((m) => m['@type'] == 'downloadFile').single['file_id'],
+        99,
+      );
+      expect(td.sent.where((m) => m['@type'] == 'getMessage'), hasLength(1));
+    },
+  );
+
+  test(
+    'legacy plain video uses a loopback range instead of a full download',
+    () async {
+      final td = ScriptedTd();
+      final file = await File(
+        '${tempDir.path}/legacy.mp4',
+      ).writeAsBytes([1, 2, 3, 4]);
+      td.onSend = (r) async => switch (r['@type']) {
+        'getMessage' => {
+          'content': {
+            '@type': 'messageDocument',
+            'document': {
+              'document': {'id': 10},
+            },
+          },
+        },
+        'getFile' => {
+          'size': 4,
+          'local': {'path': file.path, 'is_downloading_completed': true},
+        },
+        _ => {},
+      };
+      final entry = VaultEntry(
+        messageId: 10,
+        path: '/old.mp4',
+        size: 4,
+        sha256: '',
+        mtime: DateTime.utc(2026),
+      );
+      final service = OfflineThumbnailService(
+        thumbRootDir: thumbDir.path,
+        keyService: keyService,
+        td: td,
+        frameCapturer: (url) async {
+          final client = HttpClient();
+          try {
+            final req = await client.getUrl(Uri.parse(url));
+            req.headers.set('Range', 'bytes=1-2');
+            final res = await req.close();
+            expect(await res.expand((e) => e).toList(), [2, 3]);
+            return _kSampleJpeg;
+          } finally {
+            client.close(force: true);
+          }
+        },
+      );
+      addTearDown(service.dispose);
+      expect(await service.requestVaultThumbnail(chatId, entry), _kSampleJpeg);
+      expect(td.sent.where((m) => m['@type'] == 'downloadFile'), isEmpty);
+    },
+  );
+
+  test(
+    'remote TVENC ignores Telegram image and rejects a frame arriving after lock',
+    () async {
+      final record = await createEncryptedVideoRecord(91);
+      final entry = VaultEntry(
+        messageId: 91,
+        path: record.vaultPath,
+        size: record.size,
+        sha256: '',
+        mtime: DateTime.utc(2026),
+      );
+      final td = ScriptedTd();
+      td.onSend = (r) async => switch (r['@type']) {
+        'getMessage' => {
+          'content': {
+            '@type': 'messageDocument',
+            'document': {
+              'document': {'id': 11},
+              'thumbnail': {
+                'file': {'id': 99},
+              },
+            },
+          },
+        },
+        'getFile' => {
+          'size': record.size,
+          'local': {
+            'path': record.offlinePath,
+            'is_downloading_completed': true,
+          },
+        },
+        _ => {},
+      };
+      final started = Completer<void>();
+      final frame = Completer<Uint8List>();
+      final service = OfflineThumbnailService(
+        thumbRootDir: thumbDir.path,
+        keyService: keyService,
+        td: td,
+        frameCapturer: (_) async {
+          if (!started.isCompleted) started.complete();
+          return frame.future;
+        },
+      );
+      addTearDown(service.dispose);
+      expect(await service.requestVaultThumbnail(chatId, entry), isNull);
+      expect(td.sent, isEmpty);
+      await keyService.savePassphrase(passphrase, primaryChatId: chatId);
+      await Future<void>.delayed(Duration.zero);
+      final pending = service.requestVaultThumbnail(chatId, entry);
+      await started.future.timeout(const Duration(seconds: 3));
+      await keyService.lockDevice();
+      frame.complete(_kSampleJpeg);
+      expect(await pending, isNull);
+      expect(service.getCachedBytes(record, isVaultUnlocked: true), isNull);
+      expect(td.sent.where((m) => m['file_id'] == 99), isEmpty);
+      expect(File('${thumbDir.path}/${chatId}_91.jpg').existsSync(), isFalse);
+      await keyService.savePassphrase(passphrase, primaryChatId: chatId);
+      await Future<void>.delayed(Duration.zero);
+      expect(await service.requestVaultThumbnail(chatId, entry), _kSampleJpeg);
+      expect(
+        File('${thumbDir.path}/${chatId}_91.tvthumb').existsSync(),
+        isTrue,
+      );
+      await keyService.lockDevice();
+      expect(service.getCachedBytes(record, isVaultUnlocked: true), isNull);
+    },
+  );
+
+  test('list to grid handoff keeps the queued thumbnail alive', () async {
+    final local = await File('${tempDir.path}/movie.mp4').writeAsBytes([1]);
+    final entry = VaultEntry(
+      messageId: 92,
+      path: '/movie.mp4',
+      size: 1,
+      sha256: '',
+      localPath: local.path,
+      mtime: DateTime.utc(2026),
+    );
+    var calls = 0;
+    final service = OfflineThumbnailService(
+      thumbRootDir: thumbDir.path,
+      keyService: keyService,
+      frameCapturer: (_) async {
+        calls++;
+        return _kSampleJpeg;
+      },
+    );
+    addTearDown(service.dispose);
+    var list = true;
+    final first = service.requestVaultThumbnail(
+      chatId,
+      entry,
+      visible: () => list,
+    );
+    final second = service.requestVaultThumbnail(
+      chatId,
+      entry,
+      visible: () => true,
+    );
+    list = false;
+    await first;
+    expect(await second, _kSampleJpeg);
+    expect(calls, 1);
+  });
+
+  test(
+    'locking shuts down the local encrypted thumbnail proxy before capture finishes',
+    () async {
+      final record = await createEncryptedVideoRecord(93);
+      await keyService.savePassphrase(passphrase, primaryChatId: chatId);
+      final url = Completer<Uri>();
+      final release = Completer<Uint8List>();
+      final service = OfflineThumbnailService(
+        thumbRootDir: thumbDir.path,
+        keyService: keyService,
+        frameCapturer: (uri) async {
+          url.complete(Uri.parse(uri));
+          return release.future;
+        },
+      );
+      addTearDown(service.dispose);
+      final pending = service.requestThumbnail(record);
+      final uri = await url.future.timeout(const Duration(seconds: 3));
+      await keyService.lockDevice();
+      final client = HttpClient();
+      var readable = false;
+      try {
+        final response = await (await client.getUrl(uri)).close();
+        readable = response.statusCode == 200;
+        await response.drain<void>();
+      } on IOException {
+        // Closed port or socket.
+      } finally {
+        client.close(force: true);
+        release.complete(_kSampleJpeg);
+      }
+      expect(await pending, isNull);
+      expect(readable, isFalse);
+    },
+  );
+
+  test('a scrolled away cell stops before extracting a remote frame', () async {
+    var visible = true;
+    var calls = 0;
+    final td = ScriptedTd()
+      ..onSend = (request) async {
+        visible = false;
+        return {
+          'content': {
+            '@type': 'messageDocument',
+            'document': {
+              'document': {'id': 10},
+            },
+          },
+        };
+      };
+    final service = OfflineThumbnailService(
+      thumbRootDir: thumbDir.path,
+      keyService: keyService,
+      td: td,
+      frameCapturer: (_) async {
+        calls++;
+        return _kSampleJpeg;
+      },
+    );
+    addTearDown(service.dispose);
+    final entry = VaultEntry(
+      messageId: 94,
+      path: '/old.mp4',
+      size: 4,
+      sha256: '',
+      mtime: DateTime.utc(2026),
+    );
+    final result = await service.requestVaultThumbnail(
+      chatId,
+      entry,
+      visible: () => visible,
+    );
+    expect(calls, 0);
+    expect(result, isNull);
+  });
 
   test('manual lock prevents remembered keys reloading during storage cleanup', () async {
     final started = Completer<void>();

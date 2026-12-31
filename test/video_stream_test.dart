@@ -193,6 +193,48 @@ void main() {
       expect(obsolete, isTrue);
     },
   );
+  test(
+    'background thumbnails limit total requests across multipart seeks',
+    () async {
+      final preview = TelegramVideoSource(
+        td: td,
+        resolve: (id) async => id,
+        size: 8,
+        previewBudget: 5,
+        parts: const [
+          VaultFilePart(messageId: 1, offset: 0, size: 4),
+          VaultFilePart(messageId: 2, offset: 4, size: 4),
+        ],
+      );
+      addTearDown(preview.dispose);
+      expect(await preview.read(0, 5), [0, 1, 2, 3, 4]);
+      await expectLater(preview.read(5, 1), throwsStateError);
+      final downloads = td.requests.where((r) => r['@type'] == 'downloadFile');
+      expect(downloads.map((r) => r['limit']), [4, 1]);
+      expect(downloads.map((r) => r['priority']), [1, 1]);
+    },
+  );
+
+  test(
+    'background preview never redirects an active player to another offset',
+    () async {
+      expect(await source.read(3, 1), [3]);
+      final preview = TelegramVideoSource(
+        td: td,
+        resolve: (id) async => id,
+        size: 4,
+        previewBudget: 4,
+        parts: const [VaultFilePart(messageId: 1, offset: 0, size: 4)],
+      );
+      addTearDown(preview.dispose);
+      await expectLater(preview.read(0, 1), throwsStateError);
+      expect(
+        td.requests.where((r) => r['@type'] == 'downloadFile'),
+        hasLength(1),
+      );
+    },
+  );
+
   test('full download owns offset and survives stream close', () async {
     td.acquireDownload(1);
     final read = source.read(1, 2);

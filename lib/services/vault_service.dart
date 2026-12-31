@@ -15,6 +15,9 @@ import '../models/vault_entry.dart';
 import 'crypto/tvenc_format.dart';
 import 'file_intake.dart';
 import 'index_db.dart';
+import 'offline_thumbnail_service.dart';
+import 'video_thumbnail_jpeg.dart';
+import '../utils/file_viewer_kind.dart';
 import 'telegram/bot_upload_pool.dart';
 import 'telegram/channel_service.dart';
 import 'telegram/td_api_builders.dart';
@@ -87,6 +90,7 @@ class VaultService {
   final bool legacyTdApi;
   final Duration transferStallTimeout;
   final BotUploadPool? botUploadPool;
+  final VideoFrameCapturer captureUploadFrame;
   int _taskSeq = 0;
   Future<void>? _conflictRun;
 
@@ -99,6 +103,7 @@ class VaultService {
     this.legacyTdApi = true,
     this.transferStallTimeout = const Duration(minutes: 3),
     this.botUploadPool,
+    this.captureUploadFrame = OfflineThumbnailService.captureVideoFrame,
   });
 
   TransferTask _attachTaskCallbacks(TransferTask task) {
@@ -686,6 +691,7 @@ class VaultService {
     required ProgressReporter report,
     bool disableContentTypeDetection = true,
     bool isPart = false,
+    ({String path, int width, int height})? thumbnail,
   }) async {
     final pool = botUploadPool;
     if (pool != null && pool.isEnabled) {
@@ -707,6 +713,7 @@ class VaultService {
             sender: lease.client,
             task: task,
             file: file,
+            thumbnail: thumbnail,
             captionText: captionText,
             totalBytes: totalBytes,
             report: report,
@@ -751,6 +758,7 @@ class VaultService {
       sender: td,
       task: task,
       file: file,
+      thumbnail: thumbnail,
       captionText: captionText,
       totalBytes: totalBytes,
       report: report,
@@ -768,6 +776,7 @@ class VaultService {
     required ProgressReporter report,
     bool disableContentTypeDetection = true,
     bool isPart = false,
+    ({String path, int width, int height})? thumbnail,
   }) async {
     final activeSender = sender ?? td;
     task.throwIfCancelled();
@@ -784,6 +793,7 @@ class VaultService {
         'chat_id': chatId,
         'input_message_content': inputMessageDocument(
           filePath: file.path,
+          thumbnail: thumbnail,
           captionText: captionText,
           legacyApi: legacyTdApi,
           disableContentTypeDetection: disableContentTypeDetection,
@@ -1061,9 +1071,35 @@ class VaultService {
       sha256: sha,
       mtime: DateTime.now().toUtc(),
     );
+    // Only ordinary uploads may expose a preview to Telegram. TVENC1 and
+    // all encrypted parts use their own send path with no thumbnail.
+    Directory? scratch;
+    ({String path, int width, int height})? thumbnail;
     channel.markUploadPath(destPath);
     try {
+      if (!entry.isEncrypted && isStreamableVideo(entry.name) &&
+          !local.path.toLowerCase().endsWith('.tvenc')) {
+        try {
+          final frame = await task.waitFor(captureUploadFrame(local.uri.toString())
+              .timeout(const Duration(seconds: 12)));
+          if (frame != null) {
+            final jpeg = await compute(videoThumbnailJpeg, frame);
+            if (jpeg != null) {
+              scratch = await Directory.systemTemp.createTemp('tv_preview_');
+              final path = p.join(scratch.path, 'thumb.jpg');
+              await File(path).writeAsBytes(jpeg.bytes);
+              thumbnail = (path: path, width: jpeg.width, height: jpeg.height);
+            }
+          }
+        } on TransferCancelledException {
+          rethrow;
+        } catch (_) {
+          // A failed frame extraction must not block the upload.
+        }
+      }
+      task.throwIfCancelled();
       final messageId = await _sendDocumentWithBotPool(
+        thumbnail: thumbnail,
         task: task,
         file: local,
         captionText: encodeCaption(entry),
@@ -1075,6 +1111,13 @@ class VaultService {
       channel.changes.add(null);
     } finally {
       channel.clearUploadPath(destPath);
+      if (scratch != null) {
+        try {
+          await scratch.delete(recursive: true);
+        } on FileSystemException {
+          // Best effort on cancellation while TDLib is still releasing files.
+        }
+      }
     }
   }
 

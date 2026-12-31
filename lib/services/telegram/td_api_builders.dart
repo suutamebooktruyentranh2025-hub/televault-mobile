@@ -4,12 +4,20 @@ Map<String, dynamic> inputMessageDocument({
   required String captionText,
   required bool legacyApi,
   bool disableContentTypeDetection = false,
+  ({String path, int width, int height})? thumbnail,
 }) {
   final caption = {'@type': 'formattedText', 'text': captionText};
+  final thumb = thumbnail == null ? null : {
+    '@type': 'inputThumbnail',
+    'thumbnail': {'@type': 'inputFileLocal', 'path': thumbnail.path},
+    'width': thumbnail.width,
+    'height': thumbnail.height,
+  };
   if (legacyApi) {
     return {
       '@type': 'inputMessageDocument',
       'document': {'@type': 'inputFileLocal', 'path': filePath},
+      if (thumb != null) 'thumbnail': thumb,
       'caption': caption,
     };
   }
@@ -18,6 +26,7 @@ Map<String, dynamic> inputMessageDocument({
     'document': {
       '@type': 'inputDocument',
       'document': {'@type': 'inputFileLocal', 'path': filePath},
+      if (thumb != null) 'thumbnail': thumb,
       'disable_content_type_detection': disableContentTypeDetection,
     },
     'caption': caption,

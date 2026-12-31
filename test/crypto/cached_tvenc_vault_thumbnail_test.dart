@@ -59,6 +59,7 @@ void main() {
       defaultPolicy: TvencAutoLockPolicy.after5Min,
     );
     thumbService = OfflineThumbnailService(
+      imageCache: PaintingBinding.instance.imageCache,
       thumbRootDir: '${tempDir.path}/thumbs',
       keyService: keyService,
       frameCapturer: (_) async {
@@ -73,6 +74,69 @@ void main() {
     keyService.dispose();
     if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
   });
+
+  testWidgets(
+    'ordinary video shows one cached frame in both views even while locked',
+    (tester) async {
+      final video = File('${tempDir.path}/movie.mp4')
+        ..writeAsBytesSync([1, 2, 3]);
+      final entry = VaultEntry(
+        messageId: 87,
+        path: '/movie.mp4',
+        size: 3,
+        sha256: '',
+        mtime: DateTime.utc(2026),
+        localPath: video.path,
+      );
+      await tester.runAsync(() => keyService.lockDevice());
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider(create: (_) => AppSettingsProvider()),
+            ChangeNotifierProvider<OfflineThumbnailService>.value(
+              value: thumbService,
+            ),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: Column(
+                children: [
+                  VaultFileListRow(
+                    entry: entry,
+                    chatId: chatId,
+                    selected: false,
+                    onTap: () {},
+                    onSecondaryTapUp: (_) {},
+                    onAction: (_) {},
+                  ),
+                  SizedBox(
+                    width: 180,
+                    height: 180,
+                    child: VaultFileGridTile(
+                      entry: entry,
+                      chatId: chatId,
+                      selected: false,
+                      onTap: () {},
+                      onSecondaryTapUp: (_) {},
+                      onAction: (_) {},
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 40 && find.byType(Image).evaluate().length < 2; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
+      expect(find.byType(Image), findsNWidgets(2));
+      expect(capturerCalls, 1);
+    },
+  );
 
   testWidgets(
     'cached TVENC1 video shows thumbnail in list and grid only while unlocked',
@@ -172,6 +236,7 @@ void main() {
       expect(find.byType(Image), findsNWidgets(2));
       expect(capturerCalls, greaterThanOrEqualTo(1));
 
+      final decoded = tester.widget<Image>(find.byType(Image).first).image;
       // Lock vault: thumbnails vanish immediately.
       await tester.runAsync(() => keyService.lockDevice());
       for (var i = 0; i < 20 && find.byType(Image).evaluate().isNotEmpty; i++) {
@@ -181,6 +246,7 @@ void main() {
         await tester.pump();
       }
       expect(find.byType(Image), findsNothing);
+      expect(PaintingBinding.instance.imageCache.containsKey(decoded), isFalse);
     },
   );
 }

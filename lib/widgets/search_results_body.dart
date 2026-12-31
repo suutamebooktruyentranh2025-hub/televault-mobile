@@ -621,6 +621,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                         }
                         final entry = files[i - folders.length];
                         return VaultFileGridTile(
+                          chatId: context.read<SessionProvider?>()?.activeVaultChatId,
                           entry: entry,
                           searchTitle: widget.vaultSearch
                               ? SearchMatchTitle(entry.displayName, trimmed)
@@ -666,6 +667,7 @@ class _SearchResultsBodyState extends State<SearchResultsBody> {
                         }
                         final entry = files[i - folders.length];
                         return VaultFileListRow(
+                          chatId: context.read<SessionProvider?>()?.activeVaultChatId,
                           entry: entry,
                           searchTitle: widget.vaultSearch
                               ? SearchMatchTitle(entry.displayName, trimmed)

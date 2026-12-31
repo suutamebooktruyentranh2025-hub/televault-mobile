@@ -10,13 +10,14 @@ import '../providers/session_provider.dart';
 import '../services/cover_cache_service.dart';
 import '../services/offline_download_service.dart';
 import '../utils/cover_picker.dart';
+import '../utils/file_viewer_kind.dart';
 import '../utils/trash.dart';
 import 'app_breakpoints.dart';
 import 'app_ui_components.dart';
 import 'drive_file_icon.dart';
 import 'entry_tile.dart';
 import 'vault_cover_thumbnail.dart';
-import 'vault_encrypted_video_thumbnail.dart';
+import 'vault_video_thumbnail.dart';
 import 'vault_menu_items.dart';
 
 String formatMtime(DateTime dt) => DateFormat.yMMMd().format(dt.toLocal());
@@ -426,9 +427,7 @@ class VaultFileListRow extends StatelessWidget {
         size: 22,
       ),
     );
-    final showEncryptedVideoThumb = entry.isEncrypted &&
-        entry.localPath != null &&
-        entry.localPath!.isNotEmpty &&
+    final showVideoThumb = (entry.isEncrypted || isStreamableVideo(entry.name)) &&
         chatId != null &&
         chatId != 0;
     return SizedBox.square(
@@ -440,13 +439,12 @@ class VaultFileListRow extends StatelessWidget {
               : cs.surfaceContainerHighest.withValues(alpha: 0.65),
           borderRadius: BorderRadius.circular(10),
         ),
-        child: showEncryptedVideoThumb
+        child: showVideoThumb
             ? ClipRRect(
                 borderRadius: BorderRadius.circular(10),
-                child: VaultEncryptedVideoThumbnail(
+                child: VaultVideoThumbnail(
                   chatId: chatId!,
-                  messageId: entry.messageId,
-                  localPath: entry.localPath!,
+                  entry: entry,
                   placeholder: fallback,
                 ),
               )
@@ -892,15 +890,13 @@ class VaultFileGridTile extends StatelessWidget {
     final bg = selected
         ? cs.primaryContainer.withValues(alpha: 0.45)
         : (isDark ? cs.surfaceContainer : cs.surfaceContainerLow);
-    final showEncryptedVideoThumb = entry.isEncrypted &&
-        entry.localPath != null &&
-        entry.localPath!.isNotEmpty &&
+    final showVideoThumb = (entry.isEncrypted || isStreamableVideo(entry.name)) &&
         chatId != null &&
         chatId != 0;
-    final showImagePreview = isCoverImageFile(entry.displayName) &&
+    final showImagePreview = !entry.isEncrypted && isCoverImageFile(entry.displayName) &&
         (entry.localPath != null || (chatId != null && coverService != null));
 
-    if (showImagePreview || showEncryptedVideoThumb) {
+    if (showImagePreview || showVideoThumb) {
       final placeholder = ColoredBox(
         color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
         child: Center(
@@ -936,11 +932,10 @@ class VaultFileGridTile extends StatelessWidget {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      showEncryptedVideoThumb
-                          ? VaultEncryptedVideoThumbnail(
+                      showVideoThumb
+                          ? VaultVideoThumbnail(
                               chatId: chatId!,
-                              messageId: entry.messageId,
-                              localPath: entry.localPath!,
+                              entry: entry,
                               placeholder: placeholder,
                             )
                           : VaultCoverThumbnail(

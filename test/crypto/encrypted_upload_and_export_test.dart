@@ -180,6 +180,8 @@ void main() {
             expect(File(path).existsSync(), isTrue);
             expect(p.basename(path), matches(neutralStagingPattern));
             expect(docWrapper['disable_content_type_detection'], isTrue);
+            expect(content.containsKey('thumbnail'), isFalse);
+            expect(docWrapper.containsKey('thumbnail'), isFalse);
             capturedCaption = (content['caption'] as Map<String, dynamic>)['text']
                 as String;
 
@@ -443,6 +445,8 @@ void main() {
             final caption = (content['caption'] as Map<String, dynamic>)['text']
                 as String;
             expect(docWrapper['disable_content_type_detection'], isTrue);
+            expect(content.containsKey('thumbnail'), isFalse);
+            expect(docWrapper.containsKey('thumbnail'), isFalse);
             uploadedPaths.add(path);
             uploadedCaptions.add(caption);
 

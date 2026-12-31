@@ -4,6 +4,7 @@ import 'dart:io';
 import 'helpers/test_db.dart';
 
 import 'package:crypto/crypto.dart';
+import 'package:image/image.dart' as img;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:televault/models/vault_entry.dart';
@@ -45,6 +46,74 @@ void main() {
   tearDown(() async {
     await db.close();
     await deleteTestDb(dbPath);
+  });
+
+  for (final legacy in [true, false]) {
+    test(
+      'plain video attaches a small JPEG and removes temporary file legacy=$legacy',
+      () async {
+        final dir = Directory.systemTemp.createTempSync();
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final video = await File(
+          '${dir.path}/demo.mp4',
+        ).writeAsBytes([1, 2, 3]);
+        final service = VaultService(
+          td: td,
+          db: db,
+          channel: vault.channel,
+          queue: vault.queue,
+          chatId: -100,
+          legacyTdApi: legacy,
+          captureUploadFrame: (_) async =>
+              img.encodePng(img.Image(width: 640, height: 360)),
+        );
+        File? thumbnail;
+        td.onSend = (r) async {
+          if (r['@type'] != 'sendMessage') return {};
+          final content = r['input_message_content'];
+          final input = (legacy ? content : content['document'])['thumbnail'];
+          expect(input['@type'], 'inputThumbnail');
+          thumbnail = File(input['thumbnail']['path']);
+          final bytes = await thumbnail!.readAsBytes();
+          expect(bytes.length, lessThan(200000));
+          expect(img.decodeJpg(bytes)!.width, 320);
+          expect(input['height'], 180);
+          return {'id': 109};
+        };
+        final (_, done) = service.enqueueUpload(video, '/demo.mp4');
+        await done;
+        expect(thumbnail, isNotNull);
+        expect(thumbnail!.existsSync(), isFalse);
+        expect((await db.getAll()).single.messageId, 109);
+      },
+    );
+  }
+
+  test('missing video decoder does not block a plain upload', () async {
+    final dir = Directory.systemTemp.createTempSync();
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final video = await File('${dir.path}/movie.mp4').writeAsBytes([1, 2, 3]);
+    var calls = 0;
+    final service = VaultService(
+      td: td,
+      db: db,
+      channel: vault.channel,
+      queue: vault.queue,
+      chatId: -100,
+      captureUploadFrame: (_) async {
+        calls++;
+        throw StateError('no decoder');
+      },
+    );
+    td.responses['sendMessage'] = [
+      {'id': 111},
+    ];
+    final (_, done) = service.enqueueUpload(video, '/movie.mp4');
+    await done;
+    expect(calls, 1);
+    expect((await db.getAll()).single.messageId, 111);
+    final request = td.sent.singleWhere((r) => r['@type'] == 'sendMessage');
+    expect(request['input_message_content']['thumbnail'], isNull);
   });
 
   test('renameFile edits caption with new path', () async {
@@ -781,6 +850,7 @@ void main() {
     await done.timeout(const Duration(seconds: 1));
     expect(task.status, TransferStatus.failed);
     expect(task.error.toString(), contains('FILE_PARTS_INVALID'));
+    expect((await db.transfersPending()).single.status, 'failed');
   });
 
   test('enqueueUpload fails fast on stall timeout when no progress arrives', () async {
@@ -1007,6 +1077,7 @@ void main() {
     await done.timeout(const Duration(seconds: 1));
     expect(task.status, TransferStatus.failed);
     expect(task.error.toString(), contains('SYNC_SEND_FAILED'));
+    expect((await db.transfersPending()).single.status, 'failed');
   });
 
   test('enqueueDownload fails fast when downloadFile returns can_be_downloaded false and cancels on stall', () async {

@@ -890,7 +890,7 @@ class _OfflineThumbTileState extends State<_OfflineThumbTile> {
               Image.memory(
                 thumbBytes,
                 fit: BoxFit.cover,
-                gaplessPlayback: true,
+                gaplessPlayback: false,
               ),
               if (widget.file.kind == ViewerKind.video)
                 Center(

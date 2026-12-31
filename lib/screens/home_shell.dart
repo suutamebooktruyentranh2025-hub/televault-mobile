@@ -134,6 +134,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _tvencKeyService.sessionRevision.addListener(_refreshTvencLockState);
     unawaited(_refreshTvencLockState());
     _offlineThumbService = OfflineThumbnailService(
+      imageCache: PaintingBinding.instance.imageCache,
+      td: session.boot.td,
       thumbRootDir: p.join(
         session.boot.auth.databaseDirectory,
         'offline_thumbnails',
