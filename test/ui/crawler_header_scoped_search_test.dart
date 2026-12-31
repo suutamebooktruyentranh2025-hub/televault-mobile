@@ -985,6 +985,70 @@ void main() {
   });
 
   testWidgets(
+    'uncached TVENC tries streaming before offering a full download',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final h = await tester.runAsync(_createHarness);
+      if (h == null) fail('harness failed');
+      addTearDown(() async {
+        h.session.dispose();
+        await h.td.close();
+        await h.db.close();
+        await deleteTestDb(h.dbPath);
+        if (h.tempDir.existsSync()) h.tempDir.deleteSync(recursive: true);
+      });
+
+      await tester.runAsync(() => h.db.upsert(VaultEntry(
+            messageId: 777,
+            path: '/sample.mp4.tvenc',
+            size: 1024,
+            sha256: 'sha777',
+            mtime: DateTime.utc(2026, 6, 1),
+          )));
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: h.settings),
+            ChangeNotifierProvider<SessionProvider>.value(value: h.session),
+          ],
+          child: MaterialApp(
+            theme: CrawlerTheme.light(),
+            home: const HomeShell(),
+          ),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 40)),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('sample.mp4'));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 60)),
+      );
+      await tester.pump();
+
+      await tester.pumpAndSettle();
+      expect(h.session.queue.tasks, isEmpty);
+      expect(find.text(h.settings.t('reader_video_error_title')), findsOneWidget);
+      expect(find.text(h.settings.t('transfer_retry')), findsOneWidget);
+      expect(h.td.sent.any((r) => r['@type'] == 'getMessage' &&
+          r['chat_id'] == -100 && r['message_id'] == 777), isTrue);
+      await tester.tap(find.text(h.settings.t('action_download')));
+      await tester.pumpAndSettle();
+      expect(h.session.queue.tasks, hasLength(1));
+      for (final task in List.of(h.session.queue.tasks)) {
+        h.session.queue.cancel(task.id);
+      }
+      await tester.pump(const Duration(seconds: 3));
+    },
+  );
+
+  testWidgets(
     'tapping uncached non-direct-previewable file automatically starts Preview flow instead of file_not_cached SnackBar',
     (tester) async {
       tester.view.physicalSize = const Size(390, 800);

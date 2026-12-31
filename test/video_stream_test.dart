@@ -1,0 +1,269 @@
+import 'dart:typed_data';
+import 'dart:async';
+import 'dart:io';
+import 'dart:convert';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:televault/models/vault_entry.dart';
+import 'package:televault/services/crypto/encrypted_video_proxy_server.dart';
+import 'package:televault/services/telegram/td_client.dart';
+import 'package:televault/services/telegram/video_source.dart';
+
+class FakeTd implements TdSender {
+  final Map<int, File> files;
+  FakeTd(this.files);
+  bool hidden = false;
+  bool complete = false;
+  bool stall = false;
+  final requests = <Map<String, dynamic>>[];
+  final ready = <int, (int, int)>{};
+  final events = StreamController<Map<String, dynamic>>.broadcast();
+  @override
+  Stream<Map<String, dynamic>> get updates => events.stream;
+  @override
+  Future<Map<String, dynamic>> send(Map<String, dynamic> request) async {
+    requests.add(request);
+    final id = request['file_id'] as int;
+    final offset = request['offset'] as int? ?? 0;
+    if (request['@type'] == 'readFilePart') {
+      return {
+        'data': base64Encode(
+          files[id]!.readAsBytesSync().sublist(
+            offset,
+            offset + (request['count'] as int),
+          ),
+        ),
+      };
+    }
+    if (request['@type'] == 'deleteFile') ready.remove(id);
+    if (request['@type'] == 'downloadFile' && !stall) {
+      ready[id] = (offset, offset + (request['limit'] as int));
+    }
+    final span = ready[id];
+    if (request['@type'] == 'getFileDownloadedPrefixSize') {
+      return {
+        'size': span != null && offset >= span.$1 && offset < span.$2
+            ? span.$2 - offset
+            : 0,
+      };
+    }
+    return {
+      'size': files[id]!.lengthSync(),
+      'local': {
+        'path': hidden ? '' : files[id]!.path,
+        'can_be_downloaded': true,
+        'is_downloading_completed': complete,
+        'downloaded_size': span == null ? 0 : span.$2 - span.$1,
+      },
+    };
+  }
+}
+
+void main() {
+  late FakeTd td;
+  late TelegramVideoSource source;
+  setUp(() async {
+    final dir = Directory.systemTemp.createTempSync();
+    td = FakeTd({
+      1: await File('${dir.path}/1').writeAsBytes([0, 1, 2, 3]),
+      2: await File('${dir.path}/2').writeAsBytes([4, 5, 6, 7]),
+    });
+    source = TelegramVideoSource(
+      td: td,
+      resolve: (id) async => id,
+      size: 8,
+      parts: const [
+        VaultFilePart(messageId: 2, offset: 4, size: 4),
+        VaultFilePart(messageId: 1, offset: 0, size: 4),
+      ],
+    );
+    addTearDown(() async {
+      await source.dispose();
+      await td.events.close();
+      dir.deleteSync(recursive: true);
+    });
+  });
+  test(
+    'HTTP HEAD fetches nothing, range crosses parts, suffix reuses cache',
+    () async {
+      final session = await EncryptedVideoProxyServer.startStream(
+        name: 'a.mp4',
+        size: 8,
+        read: source.read,
+      );
+      addTearDown(session.dispose);
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      await (await (await client.headUrl(
+        session.streamUri,
+      )).close()).drain<void>();
+      expect(td.requests, isEmpty);
+      for (final range in ['2-5', '-2']) {
+        final request = await client.getUrl(session.streamUri);
+        request.headers.set('Range', 'bytes=$range');
+        final response = await request.close();
+        expect(response.statusCode, 206);
+        expect(
+          await response.expand((b) => b).toList(),
+          range == '2-5' ? [2, 3, 4, 5] : [6, 7],
+        );
+      }
+      final downloads = td.requests.where((r) => r['@type'] == 'downloadFile');
+      expect(downloads.map((r) => r['offset']), [2, 0]);
+      expect(downloads.map((r) => r['limit']), [2, 4]);
+    },
+  );
+  test(
+    'large sparse video seeks without fetching the middle and respects the budget',
+    () async {
+      const size = 16 * 1024 * 1024;
+      final file = await td.files[1]!.open(mode: FileMode.append);
+      await file.setPosition(size - 1);
+      await file.writeByte(99);
+      await file.close();
+      final video = TelegramVideoSource(
+        td: td,
+        resolve: (id) async => id,
+        size: size,
+        cacheBudget: 0,
+        parts: const [VaultFilePart(messageId: 1, offset: 0, size: size)],
+      );
+      addTearDown(video.dispose);
+      final session = await EncryptedVideoProxyServer.startStream(
+        name: 'probe.mp4',
+        size: size,
+        read: video.read,
+      );
+      addTearDown(session.dispose);
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      for (final range in ['0-1', '-1']) {
+        final request = await client.getUrl(session.streamUri);
+        request.headers.set('Range', 'bytes=$range');
+        final response = await request.close();
+        expect(response.statusCode, 206);
+        expect(
+          await response.expand((b) => b).toList(),
+          range == '-1' ? [99] : [0, 1],
+        );
+        expect(td.ready, isEmpty);
+      }
+      final downloads = td.requests.where((r) => r['@type'] == 'downloadFile');
+      expect(downloads.map((r) => r['offset']), [0, size - 1]);
+      expect(downloads.map((r) => r['limit']), [256 * 1024, 1]);
+    },
+  );
+  test('completed native files are read without takeover or removal', () async {
+    td.complete = true;
+    expect(await source.read(0, 2), [0, 1]);
+    await source.dispose();
+    expect(td.requests.map((r) => r['@type']), ['getFile']);
+  });
+  test(
+    'seek supersedes an open-ended GET even before socket teardown',
+    () async {
+      final started = Completer<void>();
+      final release = Completer<void>();
+      var obsolete = false;
+      final session = await EncryptedVideoProxyServer.startStream(
+        name: 'seek.mp4',
+        size: 512 * 1024,
+        read: (offset, count, {cancelled}) async {
+          if (offset == 0) {
+            started.complete();
+            await release.future;
+            obsolete = cancelled!();
+          }
+          return Uint8List(count);
+        },
+      );
+      addTearDown(session.dispose);
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      final first = await client.getUrl(session.streamUri);
+      first.headers.set('Range', 'bytes=0-');
+      final pending = first.close().then((res) => res.drain<void>());
+      await started.future;
+      final seek = await client.getUrl(session.streamUri);
+      seek.headers.set('Range', 'bytes=524280-');
+      final response = await seek.close();
+      expect(response.statusCode, 206);
+      await response.drain<void>();
+      release.complete();
+      await pending;
+      expect(obsolete, isTrue);
+    },
+  );
+  test('full download owns offset and survives stream close', () async {
+    td.acquireDownload(1);
+    final read = source.read(1, 2);
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    td.ready[1] = (0, 4);
+    td.events.add({
+      '@type': 'updateFile',
+      'file': {'id': 1},
+    });
+    expect(await read, [1, 2]);
+    await source.dispose();
+    expect(
+      td.requests.where(
+        (r) => [
+          'downloadFile',
+          'cancelDownloadFile',
+          'deleteFile',
+        ].contains(r['@type']),
+      ),
+      isEmpty,
+    );
+    expect(td.releaseDownload(1), isTrue);
+  });
+  test('uses TDLib bytes when the native cache path is unavailable', () async {
+    td.hidden = true;
+    expect(await source.read(1, 2).timeout(const Duration(seconds: 1)), [1, 2]);
+    expect(
+      td.requests.singleWhere((r) => r['@type'] == 'readFilePart')['count'],
+      2,
+    );
+  });
+  test('a cancelled read releases the offset for a new seek', () async {
+    td.stall = true;
+    var aborted = false;
+    final first = source.read(0, 1, cancelled: () => aborted);
+    await Future<void>.delayed(const Duration(milliseconds: 25));
+    aborted = true;
+    td.stall = false;
+    await expectLater(
+      first.timeout(const Duration(seconds: 1)),
+      throwsStateError,
+    );
+    expect(await source.read(3, 1), [3]);
+  });
+  test(
+    'clean up partial data after interruption, preserve existing complete files',
+    () async {
+      td.ready[1] = (1, 3);
+      expect(await source.read(0, 1), [0]);
+      await source.dispose();
+      expect(td.ready.containsKey(1), isFalse);
+    },
+  );
+  test('close after handoff never deletes the full transfer', () async {
+    expect(await source.read(0, 1), [0]);
+    td.acquireDownload(1);
+    td.releaseDownload(1);
+    await source.dispose();
+    expect(td.ready.containsKey(1), isTrue);
+  });
+  test('rejects missing bytes and use after close', () async {
+    expect(
+      () => TelegramVideoSource(
+        td: td,
+        resolve: (id) async => id,
+        size: 5,
+        parts: const [VaultFilePart(messageId: 1, offset: 1, size: 4)],
+      ),
+      throwsFormatException,
+    );
+    await source.dispose();
+    await expectLater(source.read(0, 1), throwsStateError);
+  });
+}

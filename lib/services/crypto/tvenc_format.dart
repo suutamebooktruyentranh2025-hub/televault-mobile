@@ -5,6 +5,9 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
+/// Reads up to [count] bytes at an absolute offset.
+typedef VideoRead = Future<Uint8List> Function(int offset, int count);
+
 /// Thrown when a file does not conform to the `TVENC1` binary structure.
 class TvencFormatException implements Exception {
   const TvencFormatException(this.message);
@@ -157,8 +160,16 @@ class TvencCipher {
 
   /// Reads and validates the 64-byte `TVENC1` header plus 4-byte `metaCipherLen`.
   static Future<TvencHeader> readHeader(RandomAccessFile raf) async {
-    await raf.setPosition(0);
-    final raw = await _readExact(raf, _headerWithMetaLenSize);
+    return readHeaderFrom(_fileReader(raf));
+  }
+
+  static VideoRead _fileReader(RandomAccessFile raf) => (offset, count) async {
+    await raf.setPosition(offset);
+    return _readExact(raf, count);
+  };
+
+  static Future<TvencHeader> readHeaderFrom(VideoRead read) async {
+    final raw = await read(0, _headerWithMetaLenSize);
     if (raw.length < _headerWithMetaLenSize) {
       throw const TvencFormatException('Truncated TVENC1 header');
     }
@@ -221,6 +232,12 @@ class TvencCipher {
     TvencHeader header,
     Uint8List fileAesKey,
   ) async {
+    return decryptMetadataFrom(_fileReader(raf), header, fileAesKey);
+  }
+
+  static Future<TvencEmbeddedMeta> decryptMetadataFrom(
+    VideoRead read, TvencHeader header, Uint8List fileAesKey,
+  ) async {
     _validateAesKey(fileAesKey);
     if (header.metaCipherLen == 0 || header.metaCipherLen > maxMetaCipherLen) {
       throw TvencFormatException(
@@ -228,15 +245,14 @@ class TvencCipher {
       );
     }
 
-    await raf.setPosition(0);
-    // Read header AAD directly from disk so any mutation to bytes 0..67 fails GCM.
-    final aad = await _readExact(raf, _headerWithMetaLenSize);
+    // Read header AAD directly from the source so any mutation to bytes 0..67 fails GCM.
+    final aad = await read(0, _headerWithMetaLenSize);
     if (aad.length < _headerWithMetaLenSize) {
       throw const TvencFormatException('Truncated TVENC1 header');
     }
 
     final cipherAndTagLen = header.metaCipherLen + _gcmTagLength;
-    final rawMeta = await _readExact(raf, cipherAndTagLen);
+    final rawMeta = await read(_headerWithMetaLenSize, cipherAndTagLen);
     if (rawMeta.length < cipherAndTagLen) {
       throw const TvencAuthenticationException(
         'Truncated TVENC1 metadata block',
@@ -401,6 +417,12 @@ class TvencCipher {
     Uint8List fileAesKey,
     int chunkIndex,
   ) async {
+    return decryptChunkFrom(_fileReader(raf), await raf.length(), header, fileAesKey, chunkIndex);
+  }
+
+  static Future<Uint8List> decryptChunkFrom(
+    VideoRead read, int fileLength, TvencHeader header, Uint8List fileAesKey, int chunkIndex,
+  ) async {
     _validateAesKey(fileAesKey);
     final totalChunks = header.totalChunks;
     if (header.originalPlaintextSize == 0 || totalChunks == 0) {
@@ -423,7 +445,6 @@ class TvencCipher {
         chunkIndex * (header.chunkPlaintextSize + _gcmTagLength);
     final cipherAndTagLen = expectedPlainLen + _gcmTagLength;
 
-    final fileLength = await raf.length();
     if (physicalOffset < 0 ||
         cipherAndTagLen < 0 ||
         physicalOffset > fileLength - cipherAndTagLen) {
@@ -432,8 +453,7 @@ class TvencCipher {
       );
     }
 
-    await raf.setPosition(physicalOffset);
-    final raw = await _readExact(raf, cipherAndTagLen);
+    final raw = await read(physicalOffset, cipherAndTagLen);
     if (raw.length < cipherAndTagLen) {
       throw TvencAuthenticationException(
         'Truncated TVENC1 chunk $chunkIndex',

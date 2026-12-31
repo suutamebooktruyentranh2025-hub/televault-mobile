@@ -447,6 +447,11 @@ void main() {
     h.td.responses['getChats'] = [
       {'chat_ids': <int>[]},
     ];
+    // Trash is optional. Exercise a configuration with it at index 3.
+    await h.settings.setVisibleTabIds(const [
+      AppTabSettings.tabVault, AppTabSettings.tabDownloads,
+      AppTabSettings.tabShared, AppTabSettings.tabTrash,
+    ]);
     await h.db.upsert(VaultEntry.dirMarker(messageId: 1, path: '/Rác/'));
     await h.db.upsert(VaultEntry(
       messageId: 2,

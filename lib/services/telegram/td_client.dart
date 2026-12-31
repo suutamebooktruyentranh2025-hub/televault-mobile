@@ -38,7 +38,22 @@ abstract class TdSender {
 extension TdDownloadUsers on TdSender {
   static final _users = Expando<Map<int, int>>();
 
+  // A full transfer takes precedence over bounded playback windows.
+  static final _listeners = Expando<Map<int, void Function()>>();
+
+  bool hasFullDownload(int fileId) => _users[this]?.containsKey(fileId) ?? false;
+
+  void watchFullDownload(int fileId, void Function()? listener) {
+    final map = _listeners[this] ??= {};
+    if (listener == null) {
+      map.remove(fileId);
+    } else {
+      map[fileId] = listener;
+    }
+  }
+
   void acquireDownload(int fileId) {
+    _listeners[this]?[fileId]?.call();
     final users = _users[this] ??= <int, int>{};
     users[fileId] = (users[fileId] ?? 0) + 1;
   }

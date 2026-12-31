@@ -408,8 +408,12 @@ void main() {
         'local': {'is_downloading_completed': true, 'path': tmp.path},
       },
     ];
+    var handedOff = false;
+    td.watchFullDownload(50, () => handedOff = true);
     final (_, done) = vault.enqueueDownload((await db.getAll()).single);
     await done;
+    expect(handedOff, isTrue);
+    expect(td.hasFullDownload(50), isFalse);
     expect(td.sent.where((r) => r['@type'] == 'downloadFile'), isEmpty);
     expect(await vault.readLocalPath(5), tmp.path);
     await tmp.delete();
@@ -856,6 +860,32 @@ void main() {
     expect(await vault.readLocalPath(5), tmp.path);
     final dlReq = td.sent.singleWhere((r) => r['@type'] == 'downloadFile');
     expect(dlReq['priority'], 16);
+  });
+
+  test('stale inactive window update does not fail a full download', () async {
+    final entry = f(5, '/video.mp4', sha256: '');
+    await db.upsert(entry);
+    td.responses['getMessage'] = [
+      {'content': {'@type': 'messageDocument', 'document': {'document': {'id': 50}}}},
+    ];
+    td.responses['getFile'] = [
+      {'local': {'is_downloading_active': true}},
+      {'local': {'is_downloading_active': true}},
+    ];
+    final (task, done) = vault.enqueueDownload(entry);
+    await waitForRequest('downloadFile');
+    for (final active in [true, false]) {
+      td.updateCtrl.add({'@type': 'updateFile', 'file': {
+        'id': 50, 'local': {'is_downloading_active': active},
+      }});
+    }
+    await waitForRequest('getFile', count: 2);
+    td.updateCtrl.add({'@type': 'updateFile', 'file': {
+      'id': 50, 'local': {'is_downloading_completed': true, 'path': dbPath},
+    }});
+    await done.timeout(const Duration(seconds: 1));
+    expect(await vault.readLocalPath(5), dbPath);
+    expect(task.status, isNot(TransferStatus.failed));
   });
 
   test('enqueueDownload fails fast when TDLib stops download without completing', () async {

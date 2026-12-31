@@ -80,6 +80,24 @@ void main() {
     }
   });
 
+  test('remote TVENC authenticates only requested chunks across a boundary', () async {
+    final fixture = await _createEncryptedFixture(tempDir, payloadSize: 10001);
+    final bytes = await fixture.encryptedFile.readAsBytes();
+    final reads = <int>[];
+    final session = await EncryptedVideoProxyServer.startStream(
+      name: 'clip.tvenc', size: bytes.length, fileAesKey: fixture.fileAesKey,
+      read: (offset, count, {cancelled}) async {
+        reads.add(offset);
+        return bytes.sublist(offset, offset + count);
+      },
+    );
+    addTearDown(session.dispose);
+    final request = await client.getUrl(session.streamUri);
+    request.headers.set('Range', 'bytes=4094-4100');
+    expect(await _readResponseBytes(await request.close()), fixture.plaintext.sublist(4094,4101));
+    expect(reads.where((i) => i > 68), hasLength(2));
+  });
+
   test('HEAD returns 200 with Accept-Ranges, Content-Length, and Content-Type',
       () async {
     final fixture = await _createEncryptedFixture(tempDir, payloadSize: 10000);

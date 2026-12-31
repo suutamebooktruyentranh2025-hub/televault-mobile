@@ -32,6 +32,7 @@ import '../services/offline_download_service.dart';
 import '../services/offline_thumbnail_service.dart';
 import '../services/shared_vault_manager.dart';
 import '../services/telegram/channel_service.dart';
+import '../services/telegram/video_source.dart';
 import '../services/transfer_service.dart';
 import '../services/vault_service.dart';
 import '../settings/app_settings.dart';
@@ -247,6 +248,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _closeStream?.call();
     WidgetsBinding.instance.removeObserver(this);
     _channelSub?.cancel();
     _shareSub?.cancel();
@@ -1090,7 +1092,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     } finally {
       await raf.close();
     }
-    var derived = await _tvencKeyService.tryResolveFileKeyForHeader(header);
+    return _resolveVideoKey(header);
+  }
+
+  Future<TvencDerivedFileKey?> _resolveVideoKey(TvencHeader header) async {
+    final derived = await _tvencKeyService.tryResolveFileKeyForHeader(header);
     if (derived != null) return derived;
     if (!mounted) return null;
     return showUnlockEncryptedVideoDialog(
@@ -1348,11 +1354,145 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  /// Click file — kiểm tra bản offline/cache trước; nếu chưa có sẽ tự động
-  /// tải về cache và mở qua luồng «Xem trước».
+  VoidCallback? _closeStream;
+  bool _openingStream = false;
+
+  Future<StreamRecovery?> _streamVideo(
+    VaultEntry entry, VaultService vault, IndexDb entryDb, IndexDb accountDb,
+  ) async {
+    TelegramVideoSource? source;
+    EncryptedVideoSession? proxy;
+    Uint8List? key;
+    final revision = _tvencKeyService.sessionRevision;
+    int? unlockedAt;
+    final navigator = Navigator.of(context);
+    final settings = context.read<AppSettingsProvider>();
+    MaterialPageRoute<StreamRecovery>? route;
+    var closed = false;
+    void stop() {
+      closed = true;
+      unawaited(proxy?.dispose());
+      unawaited(source?.dispose());
+    }
+    void onLock() {
+      if (unlockedAt != null && unlockedAt != _tvencKeyService.lockEpoch) {
+        stop();
+        final current = route;
+        if (current != null && current.isActive) navigator.removeRoute(current);
+      }
+    }
+    // Keep slow encrypted header requests cancellable before the player opens.
+    DialogRoute<void>? loading;
+    final delay = Timer(const Duration(milliseconds: 300), () {
+      if (closed || !mounted) return;
+      final dialog = DialogRoute<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          content: const LinearProgressIndicator(),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(settings.t('action_cancel')),
+            ),
+          ],
+        ),
+      );
+      loading = dialog;
+      unawaited(navigator.push(dialog).then((_) {
+        if (loading == dialog) stop();
+      }));
+    });
+    void hideLoading() {
+      delay.cancel();
+      final dialog = loading;
+      loading = null;
+      if (dialog != null && dialog.isActive) navigator.removeRoute(dialog);
+    }
+
+    _closeStream = stop;
+    revision.addListener(onLock);
+    try {
+      final limit = await accountDb.getCacheLimitBytes();
+      // TDLib includes partial files from other vaults and earlier sessions.
+      var native = 0;
+      try {
+        final stats = await vault.td.send({'@type': 'getStorageStatisticsFast'});
+        native = stats['files_size'] as int? ?? 0;
+      } catch (_) {
+        // Continue with the indexed size on older clients.
+      }
+      final indexed = (await entryDb.getCached()).fold<int>(0, (n, f) => n + f.size);
+      final used = native > indexed ? native : indexed;
+      if (closed || !mounted) return null;
+      final parts = entry.parts;
+      source = TelegramVideoSource(
+        td: vault.td,
+        size: entry.size,
+        cacheBudget: (limit - used).clamp(0, 64 * 1024 * 1024),
+        parts: parts != null && parts.isNotEmpty ? parts : [
+          VaultFilePart(messageId: entry.messageId, offset: 0, size: entry.size),
+        ],
+        resolve: (messageId) async {
+          final message = await vault.td.send({
+            '@type': 'getMessage', 'chat_id': vault.chatId, 'message_id': messageId,
+          });
+          final id = vault.channel.tdFileIdFromMessage(message);
+          if (id == null) throw const FormatException('Missing video document');
+          return id;
+        },
+      );
+      if (entry.isEncrypted) {
+        final header = await TvencCipher.readHeaderFrom(source.read);
+        if (!mounted || closed) return null;
+        hideLoading();
+        final derived = await _resolveVideoKey(header);
+        key = derived?.aesKeyBytes;
+        if (key == null || !mounted || closed) return null;
+        unlockedAt = _tvencKeyService.lockEpoch;
+      }
+      proxy = await EncryptedVideoProxyServer.startStream(
+        name: entry.displayName, size: entry.size, read: source.read, fileAesKey: key,
+      );
+      key?.fillRange(0, key.length, 0);
+      key = null;
+      if (!mounted || closed) return null;
+      hideLoading();
+      final uri = proxy.streamUri.toString();
+      route = MaterialPageRoute<StreamRecovery>(
+        builder: (_) => VideoPlayerScreen(
+          chatId: vault.chatId, entry: entry, mediaUri: uri,
+          progressDb: accountDb, streaming: true,
+        ),
+      );
+      return await navigator.push(route);
+    } catch (_) {
+      hideLoading();
+      key?.fillRange(0, key.length, 0);
+      if (!mounted || closed) return null;
+      stop();
+      return await showDialog<StreamRecovery>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(settings.t('reader_video_error_title')),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(settings.t('action_cancel'))),
+            TextButton(onPressed: () => Navigator.pop(ctx, StreamRecovery.retry), child: Text(settings.t('transfer_retry'))),
+            TextButton(onPressed: () => Navigator.pop(ctx, StreamRecovery.download), child: Text(settings.t('action_download'))),
+          ],
+        ),
+      );
+    } finally {
+      hideLoading();
+      revision.removeListener(onLock);
+      _closeStream = null;
+      key?.fillRange(0, key.length, 0);
+      await Future.wait([if (proxy != null) proxy.dispose(), if (source != null) source.dispose()]);
+    }
+  }
+
   Future<void> _openFile(VaultEntry e) => _previewFile(e);
 
-  /// Menu «Xem trước» — tải về cache rồi mở preview.
+  /// Prefer complete offline and cached files before streaming video.
   Future<void> _previewFile(VaultEntry e) {
     final session = context.read<SessionProvider>();
     return _previewFileFrom(
@@ -1408,6 +1548,21 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
     var localPath = e.localPath ?? await vault.readLocalPath(e.messageId);
     if (localPath == null || !File(localPath).existsSync()) {
+      if (!mounted) return;
+      if (e.size > 0 && (e.isEncrypted || isStreamableVideo(e.name))) {
+        if (_openingStream) return;
+        _openingStream = true;
+        try {
+          while (mounted) {
+            final action = await _streamVideo(e, vault, entryDb, session.accountDb);
+            if (action == null || !mounted) return;
+            if (action == StreamRecovery.download) break;
+          }
+        } finally {
+          _openingStream = false;
+        }
+      }
+      if (!mounted) return;
       final (task, done) = vault.enqueueDownload(e);
       if (!mounted) return;
       await _showDownloadProgress(task, done);

@@ -19,6 +19,8 @@ import '../../services/offline_thumbnail_service.dart';
 import '../../utils/file_viewer_kind.dart';
 import '../../widgets/readers/pro_video_controls_overlay.dart';
 
+enum StreamRecovery { retry, download }
+
 /// Resumable in-app pro cinema video player wrapping `media_kit`.
 ///
 /// Accepts either a local `'file://...'` URI or a loopback HTTP stream URI
@@ -27,6 +29,7 @@ class VideoPlayerScreen extends StatefulWidget {
   final int chatId;
   final VaultEntry entry;
   final String mediaUri;
+  final bool streaming;
   final String? localSourcePath;
   final OfflineThumbnailService? thumbnailService;
   final IndexDb progressDb;
@@ -38,6 +41,7 @@ class VideoPlayerScreen extends StatefulWidget {
     required this.chatId,
     required this.entry,
     required this.mediaUri,
+    this.streaming = false,
     this.localSourcePath,
     this.thumbnailService,
     required this.progressDb,
@@ -159,7 +163,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       _prefs = savedPrefs;
 
       MediaKit.ensureInitialized();
-      final player = Player();
+      final player = widget.streaming
+          ? Player(configuration: const PlayerConfiguration(bufferSize: 8 * 1024 * 1024))
+          : Player();
       localPlayer = player;
       final controller = VideoController(player);
 
@@ -202,6 +208,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         );
 
       await player.open(Media(widget.mediaUri));
+      if (!mounted) {
+        await player.dispose();
+        return;
+      }
       if ((_prefs.playbackSpeed - 1.0).abs() > 0.01) {
         unawaited(player.setRate(_prefs.playbackSpeed));
       }
@@ -209,11 +219,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       _saveTimer = Timer.periodic(_saveInterval, (_) {
         unawaited(_persistProgress());
       });
-
-      if (!mounted) {
-        await player.dispose();
-        return;
-      }
 
       setState(() {
         _player = player;
@@ -452,13 +457,28 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                     textAlign: TextAlign.center,
                   ),
                   const SizedBox(height: 8),
-                  Text(
-                    _error!,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
+                  if (widget.streaming)
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      children: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(context, StreamRecovery.retry),
+                          child: Text(settings.t('transfer_retry')),
+                        ),
+                        TextButton(
+                          onPressed: () => Navigator.pop(context, StreamRecovery.download),
+                          child: Text(settings.t('action_download')),
+                        ),
+                      ],
+                    )
+                  else
+                    Text(
+                      _error!,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                      textAlign: TextAlign.center,
                     ),
-                    textAlign: TextAlign.center,
-                  ),
                 ],
               ),
             ),

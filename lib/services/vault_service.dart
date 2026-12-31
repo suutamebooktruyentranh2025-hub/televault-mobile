@@ -1213,6 +1213,26 @@ class VaultService {
     if (fileId == null) throw Exception('message has no document');
     if (recordTdFileId) await db.setTdFileId(messageId, fileId);
 
+    td.acquireDownload(fileId);
+    var completed = false;
+    var started = false;
+    try {
+      final result = await _downloadClaimedFile(fileId, task, fallbackSize, onProgress, () => started = true);
+      completed = true;
+      return result;
+    } finally {
+      if (td.releaseDownload(fileId) && started && !completed) {
+        await _stopTransfer({
+          '@type': 'cancelDownloadFile', 'file_id': fileId, 'only_if_pending': false,
+        });
+      }
+    }
+  }
+
+  Future<({String path, int totalBytes})> _downloadClaimedFile(
+    int fileId, TransferTask task, int fallbackSize,
+    void Function(int, int)? onProgress, VoidCallback onStart,
+  ) async {
     final fileInfo = await td.send({'@type': 'getFile', 'file_id': fileId});
     final cached = fileInfo['local'] as Map<String, dynamic>? ?? const {};
     final totalBytes = (fileInfo['size'] as num?)?.toInt() ?? fallbackSize;
@@ -1242,10 +1262,33 @@ class VaultService {
       });
     }
 
+    // An inactive update can belong to a previous playback window. Check
+    // the current TDLib state before failing the replacement full transfer.
+    var revision = 0;
+    Future<void> confirmStopped(int observed) async {
+      try {
+        final current = await td.send({'@type': 'getFile', 'file_id': fileId});
+        if (completer.isCompleted || observed != revision) return;
+        final local = current['local'] as Map?;
+        if (local?['is_downloading_active'] == true) return;
+        final path = local?['path'] as String?;
+        if (local?['is_downloading_completed'] == true && path != null && path.isNotEmpty) {
+          completer.complete(path);
+          return;
+        }
+      } catch (_) {
+        // The interrupted transfer can be retried by the queue.
+      }
+      if (!completer.isCompleted && observed == revision) {
+        completer.completeError(Exception('Tải xuống bị gián đoạn bởi TDLib'));
+      }
+    }
+
     final sub = td.updates.listen((u) {
       if (u['@type'] != 'updateFile' || completer.isCompleted) return;
       final file = u['file'] as Map<String, dynamic>?;
       if (file == null || _tdId(file['id']) != fileId) return;
+      revision++;
       final local = file['local'] as Map<String, dynamic>? ?? const {};
       final size = (file['size'] as num?)?.toInt() ?? totalBytes;
       final got = (local['downloaded_size'] as num?)?.toInt() ?? 0;
@@ -1265,17 +1308,15 @@ class VaultService {
         sawActive = true;
       } else if (local['is_downloading_active'] == false &&
           (sawActive || local['can_be_downloaded'] == false)) {
-        completer.completeError(
-          Exception('Tải xuống bị gián đoạn bởi TDLib'),
-        );
+        unawaited(confirmStopped(revision));
       }
     });
-    td.acquireDownload(fileId);
-    var completed = false;
+    onStart();
     var awaitedCompleter = false;
     try {
       final dlResp = await task.waitFor(td.send({
         '@type': 'downloadFile', 'file_id': fileId, 'priority': 16, 'synchronous': false,
+        'offset': 0, 'limit': 0,
       }));
       final dlLocal = dlResp['local'] as Map<String, dynamic>?;
       if (dlLocal?['is_downloading_completed'] == true) {
@@ -1283,7 +1324,6 @@ class VaultService {
         if (immediatePath != null &&
             immediatePath.isNotEmpty &&
             await File(immediatePath).exists()) {
-          completed = true;
           if (!completer.isCompleted) completer.complete(immediatePath);
           onProgress?.call(totalBytes, totalBytes);
           return (path: immediatePath, totalBytes: totalBytes);
@@ -1305,7 +1345,6 @@ class VaultService {
         const Duration(minutes: 30),
         onTimeout: () => throw TimeoutException('Download timeout'),
       );
-      completed = true;
       return (path: path, totalBytes: totalBytes);
     } finally {
       if (!awaitedCompleter) {
@@ -1313,11 +1352,6 @@ class VaultService {
       }
       stallTimer?.cancel();
       await sub.cancel();
-      if (td.releaseDownload(fileId) && !completed) {
-        await _stopTransfer({
-          '@type': 'cancelDownloadFile', 'file_id': fileId, 'only_if_pending': false,
-        });
-      }
     }
   }
 

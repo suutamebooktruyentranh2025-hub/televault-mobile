@@ -107,6 +107,7 @@ class TvencKeyService {
   DateTime? _backgroundedAt;
   TvencAutoLockPolicy? _cachedPolicy;
   int _lockEpoch = 0;
+  int get lockEpoch => _lockEpoch;
 
   // Block reads while device credentials are being deleted, even if cleanup fails.
   bool _deviceLocked = false;

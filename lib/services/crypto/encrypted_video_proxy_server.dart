@@ -7,7 +7,11 @@ import 'dart:typed_data';
 
 import 'package:televault/services/crypto/tvenc_format.dart';
 
-/// Active loopback streaming session backed by an authenticated `TVENC1` file.
+typedef StreamRead = Future<Uint8List> Function(
+  int offset, int count, {bool Function()? cancelled}
+);
+
+/// Active loopback streaming session for plain or authenticated `TVENC1` video.
 class EncryptedVideoSession {
   EncryptedVideoSession._({
     required this.streamUri,
@@ -26,7 +30,7 @@ class EncryptedVideoSession {
   Future<void> dispose() => _disposeFuture ??= _onDispose();
 }
 
-/// Loopback-only (`127.0.0.1`) HTTP Range decryption proxy for `TVENC1` videos.
+/// Loopback HTTP Range proxy with optional authenticated TVENC1 decryption.
 class EncryptedVideoProxyServer {
   EncryptedVideoProxyServer._();
 
@@ -45,46 +49,60 @@ class EncryptedVideoProxyServer {
     required Uint8List fileAesKey,
     int maxCachedChunks = 2,
   }) async {
-    if (fileAesKey.length != _aes256KeyLength) {
-      throw ArgumentError.value(
-        fileAesKey.length,
-        'fileAesKey.length',
-        'Expected $_aes256KeyLength bytes',
-      );
-    }
-    if (maxCachedChunks < 0) {
-      throw ArgumentError.value(
-        maxCachedChunks,
-        'maxCachedChunks',
-        'Must be >= 0',
-      );
-    }
+    return startStream(
+      name: encryptedFile.path,
+      size: await encryptedFile.length(),
+      fileAesKey: fileAesKey,
+      maxCachedChunks: maxCachedChunks,
+      read: (offset, count, {cancelled}) async {
+        final file = await encryptedFile.open();
+        try {
+          await file.setPosition(offset);
+          return await file.read(count);
+        } finally {
+          await file.close();
+        }
+      },
+    );
+  }
 
-    final keyCopy = Uint8List.fromList(fileAesKey);
-    RandomAccessFile? initRaf;
+  /// The reader returns an owned buffer which may be cleared after use.
+  static Future<EncryptedVideoSession> startStream({
+    required String name,
+    required int size,
+    required StreamRead read,
+    Uint8List? fileAesKey,
+    int maxCachedChunks = 2,
+  }) async {
+    if (fileAesKey != null && fileAesKey.length != _aes256KeyLength) {
+      throw ArgumentError('Invalid key length');
+    }
+    if (maxCachedChunks < 0 || size < 0) {
+      throw ArgumentError('Negative cache capacity or size');
+    }
+    final keyCopy = fileAesKey == null ? Uint8List(0) : Uint8List.fromList(fileAesKey);
     HttpServer? server;
-
     try {
-      initRaf = await encryptedFile.open(mode: FileMode.read);
-      final header = await TvencCipher.readHeader(initRaf);
-      final metadata = await TvencCipher.decryptMetadata(
-        initRaf,
-        header,
-        keyCopy,
-      );
-
-      final expectedEncryptedLength = header.dataStartOffset +
-          header.originalPlaintextSize +
-          header.totalChunks * _gcmTagLength;
-      final actualEncryptedLength = await initRaf.length();
-      if (actualEncryptedLength != expectedEncryptedLength) {
-        throw const TvencAuthenticationException(
-          'TVENC1 file length does not match header',
-        );
+      TvencHeader? header;
+      final TvencEmbeddedMeta metadata;
+      if (fileAesKey != null) {
+        header = await TvencCipher.readHeaderFrom(read);
+        metadata = await TvencCipher.decryptMetadataFrom(read, header, keyCopy);
+        if (header.chunkPlaintextSize > 64 * 1024 * 1024 ||
+            header.dataStartOffset + header.originalPlaintextSize +
+                header.totalChunks * _gcmTagLength != size) {
+          throw const TvencAuthenticationException('Invalid TVENC1 size');
+        }
+      } else {
+        metadata = TvencEmbeddedMeta(originalName: name, mimeType: switch(name.split('.').last.toLowerCase()) {
+          'mp4' || 'm4v' => 'video/mp4',
+          'mkv' => 'video/x-matroska',
+          'mov' => 'video/quicktime',
+          'webm' => 'video/webm',
+          'avi' => 'video/x-msvideo',
+          _ => 'application/octet-stream',
+        });
       }
-
-      await initRaf.close();
-      initRaf = null;
 
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final token = _generateHexToken(_tokenByteLength);
@@ -98,7 +116,8 @@ class EncryptedVideoProxyServer {
 
       final handler = _ProxySessionState(
         server: server,
-        encryptedFile: encryptedFile,
+        read: read,
+        size: size,
         header: header,
         metadata: metadata,
         fileAesKey: keyCopy,
@@ -111,12 +130,11 @@ class EncryptedVideoProxyServer {
       return EncryptedVideoSession._(
         streamUri: streamUri,
         metadata: metadata,
-        plaintextSize: header.originalPlaintextSize,
+        plaintextSize: header?.originalPlaintextSize ?? size,
         onDispose: handler.dispose,
       );
     } catch (_) {
       _ProxySessionState._zeroBytes(keyCopy);
-      await initRaf?.close();
       await server?.close(force: true);
       rethrow;
     }
@@ -168,9 +186,12 @@ class _UnsatisfiableRange extends _ParsedRange {
 }
 
 class _ProxySessionState {
+  static const _plainBlockSize = 256 * 1024;
+
   _ProxySessionState({
     required this.server,
-    required this.encryptedFile,
+    required this.read,
+    required this.size,
     required this.header,
     required this.metadata,
     required this.fileAesKey,
@@ -180,8 +201,9 @@ class _ProxySessionState {
   }) : _contentType = _parseContentType(metadata.mimeType);
 
   final HttpServer server;
-  final File encryptedFile;
-  final TvencHeader header;
+  final StreamRead read;
+  final int size;
+  final TvencHeader? header;
   final TvencEmbeddedMeta metadata;
   final Uint8List fileAesKey;
   final String token;
@@ -192,6 +214,7 @@ class _ProxySessionState {
   final LinkedHashMap<int, Uint8List> _chunkCache =
       LinkedHashMap<int, Uint8List>();
   bool _disposed = false;
+  int _playbackGeneration = 0;
 
   void start() {
     server.listen(
@@ -236,7 +259,9 @@ class _ProxySessionState {
   Future<void> _handleRequest(HttpRequest request) async {
     final response = request.response;
     var headersSent = false;
-    RandomAccessFile? raf;
+    var disconnected = false;
+    unawaited(response.done.then<void>((_) { disconnected = true; },
+        onError: (Object _) { disconnected = true; }));
 
     try {
       if (_disposed) {
@@ -267,7 +292,7 @@ class _ProxySessionState {
         return;
       }
 
-      final totalSize = header.originalPlaintextSize;
+      final totalSize = header?.originalPlaintextSize ?? size;
       final rangeValues = request.headers[HttpHeaders.rangeHeader];
       final rawRangeHeader = (rangeValues != null && rangeValues.length == 1)
           ? rangeValues.first
@@ -307,8 +332,13 @@ class _ProxySessionState {
         return;
       }
 
-      raf = await encryptedFile.open(mode: FileMode.read);
-      final chunkSize = header.chunkPlaintextSize;
+      // MPV may leave a read-to-EOF socket open after seeking. Supersede
+      // that stream only. Explicit bounded ranges can still run concurrently.
+      final playback = rawRangeHeader == null ||
+          RegExp(r'^bytes=\d+-$', caseSensitive: false).hasMatch(rawRangeHeader.trim());
+      final generation = playback ? ++_playbackGeneration : null;
+      bool superseded() => generation != null && generation != _playbackGeneration;
+      final chunkSize = header?.chunkPlaintextSize ?? _plainBlockSize;
       final firstChunk = start ~/ chunkSize;
       final lastChunk = end ~/ chunkSize;
 
@@ -322,13 +352,17 @@ class _ProxySessionState {
                 chunkStartOffset +
                 1;
 
+        if (disconnected || _disposed) return;
+        if (superseded()) throw const SocketException('Playback moved');
         final slice = await _readChunkSlice(
-          raf,
+          () => disconnected || _disposed || superseded(),
           chunkIndex,
           sliceStart,
           sliceEndExclusive,
         );
         try {
+          if (disconnected || _disposed) return;
+          if (superseded()) throw const SocketException('Playback moved');
           if (!headersSent) {
             _writeMediaHeaders(
               response,
@@ -369,19 +403,13 @@ class _ProxySessionState {
           // Ignore errors when aborting a partially written response.
         }
       }
-    } finally {
-      try {
-        await raf?.close();
-      } catch (_) {
-        // Ignore close errors.
-      }
     }
   }
 
   /// Copies the requested slice synchronously on cache hits so concurrent LRU
   /// evictions or `dispose()` zeroization can never corrupt in-flight writes.
   Future<Uint8List> _readChunkSlice(
-    RandomAccessFile raf,
+    bool Function() cancelled,
     int chunkIndex,
     int sliceStart,
     int sliceEndExclusive,
@@ -390,14 +418,22 @@ class _ProxySessionState {
       throw StateError('EncryptedVideoSession has been disposed');
     }
 
+    final header = this.header;
+    if (header == null) {
+      final length = sliceEndExclusive - sliceStart;
+      final bytes = await read(chunkIndex * _plainBlockSize + sliceStart, length, cancelled: cancelled);
+      if (bytes.length != length) throw const FormatException('Short read');
+      return bytes;
+    }
     final cached = _chunkCache.remove(chunkIndex);
     if (cached != null) {
       _chunkCache[chunkIndex] = cached;
       return cached.sublist(sliceStart, sliceEndExclusive);
     }
 
-    final plain = await TvencCipher.decryptChunk(
-      raf,
+    final plain = await TvencCipher.decryptChunkFrom(
+      (offset, count) => read(offset, count, cancelled: cancelled),
+      size,
       header,
       fileAesKey,
       chunkIndex,

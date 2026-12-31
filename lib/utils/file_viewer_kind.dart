@@ -13,6 +13,8 @@ const _videoExtensions = {
   'mov',
   'webm',
   'avi',
+};
+const _audioExtensions = {
   'mp3',
   'm4a',
   'flac',
@@ -20,6 +22,13 @@ const _videoExtensions = {
 };
 const _imageExtensions = {'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'};
 const _textExtensions = {'txt', 'text', 'log', 'md', 'csv', 'json'};
+
+bool isStreamableVideo(String name) {
+  final dot = name.lastIndexOf('.');
+  if (dot < 0) return false;
+  final ext = name.substring(dot + 1).toLowerCase();
+  return ext == 'tvenc' || _videoExtensions.contains(ext);
+}
 
 /// Classifies a file name (or path) into its [ViewerKind].
 ///
@@ -39,7 +48,9 @@ ViewerKind viewerKindOf(String fileName, {bool isEncryptedVideo = false}) {
   final ext = baseName.substring(dot + 1);
   if (ext == 'cbz') return ViewerKind.comic;
   if (_ebookExtensions.contains(ext)) return ViewerKind.ebook;
-  if (_videoExtensions.contains(ext)) return ViewerKind.video;
+  if (_videoExtensions.contains(ext) || _audioExtensions.contains(ext)) {
+    return ViewerKind.video;
+  }
   if (ext == 'pdf') return ViewerKind.pdf;
   if (_imageExtensions.contains(ext)) return ViewerKind.image;
   if (_textExtensions.contains(ext)) return ViewerKind.text;

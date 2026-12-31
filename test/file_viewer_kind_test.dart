@@ -4,6 +4,15 @@ import 'package:televault/models/reading_progress.dart';
 import 'package:televault/utils/file_viewer_kind.dart';
 
 void main() {
+  test('stream only video containers and encrypted video, preserve audio downloads', () {
+    for (final ext in ['MP4','mov','mkv','webm','avi','tvenc']) {
+      expect(isStreamableVideo('clip.$ext'), isTrue);
+    }
+    for (final name in ['song.mp3','song.m4a','sample.flac','track.ogg','file.pdf','mp4']) {
+      expect(isStreamableVideo(name), isFalse);
+    }
+  });
+
   group('viewerKindOf', () {
     test('classifies cbz, mobi/azw3/epub, video, encrypted tvenc, pdf, image, text', () {
       expect(viewerKindOf('Vol_01.CBZ'), ViewerKind.comic);
