@@ -14,6 +14,8 @@ class FakeTd implements TdSender {
   bool hidden = false;
   bool complete = false;
   bool stall = false;
+  int? overrideSize;
+  int? overrideExpectedSize;
   final requests = <Map<String, dynamic>>[];
   final ready = <int, (int, int)>{};
   final events = StreamController<Map<String, dynamic>>.broadcast();
@@ -47,7 +49,8 @@ class FakeTd implements TdSender {
       };
     }
     return {
-      'size': files[id]!.lengthSync(),
+      'size': overrideSize ?? files[id]!.lengthSync(),
+      if (overrideExpectedSize != null) 'expected_size': overrideExpectedSize,
       'local': {
         'path': hidden ? '' : files[id]!.path,
         'can_be_downloaded': true,
@@ -307,5 +310,15 @@ void main() {
     );
     await source.dispose();
     await expectLater(source.read(0, 1), throwsStateError);
+  });
+
+  test('accepts size=0 with matching expected_size and rejects non-zero mismatch', () async {
+    td.overrideSize = 0;
+    td.overrideExpectedSize = 4;
+    expect(await source.read(0, 2), [0, 1]);
+
+    td.overrideSize = 9;
+    td.overrideExpectedSize = null;
+    await expectLater(source.read(2, 2), throwsFormatException);
   });
 }

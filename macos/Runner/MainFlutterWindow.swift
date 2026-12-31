@@ -1,3 +1,4 @@
+import AVFoundation
 import Cocoa
 import FlutterMacOS
 
@@ -161,6 +162,7 @@ class MainFlutterWindow: NSWindow {
     RegisterGeneratedPlugins(registry: flutterViewController)
     SaveAsBookmarkHandler.register(messenger: flutterViewController.engine.binaryMessenger)
     WindowThemeHandler.register(window: self, messenger: flutterViewController.engine.binaryMessenger)
+    MediaMuxerHandler.register(messenger: flutterViewController.engine.binaryMessenger)
 
     if let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String {
       self.title = displayName
@@ -170,5 +172,96 @@ class MainFlutterWindow: NSWindow {
     WindowThemeHandler.applyAppearance(to: self, dark: systemDark)
 
     super.awakeFromNib()
+  }
+}
+
+private enum MediaMuxerHandler {
+  static let queue = DispatchQueue(label: "com.televault.media_muxer", qos: .userInitiated)
+
+  static func register(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(
+      name: "com.televault.televault/media_muxer",
+      binaryMessenger: messenger
+    )
+    channel.setMethodCallHandler { call, result in
+      guard call.method == "muxMp4" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      guard let args = call.arguments as? [String: Any],
+            let videoPath = args["videoPath"] as? String,
+            let audioPath = args["audioPath"] as? String,
+            let outputPath = args["outputPath"] as? String else {
+        result(FlutterError(code: "bad_args", message: "videoPath, audioPath, outputPath required", details: nil))
+        return
+      }
+
+      queue.async {
+        let videoAsset = AVURLAsset(url: URL(fileURLWithPath: videoPath))
+        let audioAsset = AVURLAsset(url: URL(fileURLWithPath: audioPath))
+        let composition = AVMutableComposition()
+
+        guard let srcVideo = videoAsset.tracks(withMediaType: .video).first,
+              let dstVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "mux_failed", message: "No video track found", details: nil))
+          }
+          return
+        }
+        guard let srcAudio = audioAsset.tracks(withMediaType: .audio).first,
+              let dstAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "mux_failed", message: "No audio track found", details: nil))
+          }
+          return
+        }
+
+        do {
+          try dstVideo.insertTimeRange(CMTimeRange(start: .zero, duration: videoAsset.duration), of: srcVideo, at: .zero)
+          let audioDuration = CMTimeMinimum(audioAsset.duration, videoAsset.duration)
+          try dstAudio.insertTimeRange(CMTimeRange(start: .zero, duration: audioDuration), of: srcAudio, at: .zero)
+        } catch {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "mux_failed", message: error.localizedDescription, details: nil))
+          }
+          return
+        }
+
+        let outputUrl = URL(fileURLWithPath: outputPath)
+        let tempUrl = URL(fileURLWithPath: "\(outputPath).part")
+        let fm = FileManager.default
+        try? fm.createDirectory(at: outputUrl.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.removeItem(at: tempUrl)
+
+        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "mux_failed", message: "Could not create AVAssetExportSession", details: nil))
+          }
+          return
+        }
+        exporter.outputURL = tempUrl
+        exporter.outputFileType = .mp4
+        exporter.exportAsynchronously {
+          DispatchQueue.main.async {
+            switch exporter.status {
+            case .completed:
+              do {
+                if fm.fileExists(atPath: outputUrl.path) {
+                  try fm.removeItem(at: outputUrl)
+                }
+                try fm.moveItem(at: tempUrl, to: outputUrl)
+                result(nil)
+              } catch {
+                try? fm.removeItem(at: tempUrl)
+                result(FlutterError(code: "mux_failed", message: error.localizedDescription, details: nil))
+              }
+            default:
+              try? fm.removeItem(at: tempUrl)
+              result(FlutterError(code: "mux_failed", message: exporter.error?.localizedDescription ?? "Export failed", details: nil))
+            }
+          }
+        }
+      }
+    }
   }
 }

@@ -23,6 +23,7 @@ final class AppTabSettings {
   static const String tabSettings = 'settings';
   static const String tabTransfers = 'transfers';
   static const String tabDownloads = 'downloads';
+  static const String tabYoutube = 'youtube';
 
   static const List<String> allTabIds = <String>[
     tabVault,
@@ -31,6 +32,7 @@ final class AppTabSettings {
     tabSettings,
     tabTags,
     tabTransfers,
+    tabYoutube,
     tabTrash,
   ];
 
@@ -79,6 +81,7 @@ final class AppTabSettings {
       tabSettings => 'nav_settings',
       tabTransfers => 'transfers_title',
       tabDownloads => 'nav_downloads',
+      tabYoutube => 'nav_youtube',
       _ => null,
     };
     if (key == null) return id;

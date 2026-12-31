@@ -152,6 +152,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         AppTabSettings.tabTrash => Icons.delete_outline,
         AppTabSettings.tabTransfers => Icons.swap_vert_rounded,
         AppTabSettings.tabDownloads => Icons.offline_pin_outlined,
+        AppTabSettings.tabYoutube => Icons.ondemand_video_outlined,
         AppTabSettings.tabSettings => Icons.settings_outlined,
         _ => Icons.tab_outlined,
       };

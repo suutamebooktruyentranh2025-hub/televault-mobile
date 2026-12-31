@@ -157,6 +157,26 @@ void main() {
     expect((await db.getAll()).single.messageId, 42);
   });
 
+  test('entryFromMessage and tdFileIdFromMessage support messageVideo', () {
+    final msg = {
+      'id': 77,
+      'content': {
+        '@type': 'messageVideo',
+        'video': {
+          'video': {'id': 9001},
+        },
+        'caption': {
+          'text': '{"v":1,"path":"/YouTube/clip.mp4","size":123,"sha256":"abc","mtime":"2026-01-01T00:00:00Z"}',
+        },
+      },
+    };
+    final entry = svc.entryFromMessage(msg);
+    expect(entry, isNotNull);
+    expect(entry!.messageId, 77);
+    expect(entry.path, '/YouTube/clip.mp4');
+    expect(svc.tdFileIdFromMessage(msg), 9001);
+  });
+
   test('rekeyUploadPending follows SendSucceeded id change', () async {
     svc.listenUpdates(-100);
     svc.markUploadPending(10);

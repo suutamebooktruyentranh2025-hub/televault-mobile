@@ -450,6 +450,7 @@ void main() {
       [
         AppTabSettings.tabTags,
         AppTabSettings.tabTransfers,
+        AppTabSettings.tabYoutube,
         AppTabSettings.tabTrash,
       ],
     );

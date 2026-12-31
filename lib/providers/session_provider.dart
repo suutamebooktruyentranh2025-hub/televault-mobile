@@ -62,6 +62,7 @@ class SessionProvider extends ChangeNotifier {
 
   IndexDb get accountDb => boot.db;
   IndexDb get activeVaultDb => _activeVaultDb ?? boot.db;
+  VaultService? get primaryVault => _primaryVault;
   int? get primaryVaultChatId => _primaryVaultChatId;
   String get primaryVaultTitle => _primaryVaultTitle;
   int? get activeVaultChatId => vault?.chatId;

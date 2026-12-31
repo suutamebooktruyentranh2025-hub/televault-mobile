@@ -218,6 +218,19 @@ class DriveSidebar extends StatelessWidget {
                     _closeDrawerIfOpen(context);
                   },
                 ),
+                _NavTile(
+                  icon: Icons.ondemand_video_outlined,
+                  selectedIcon: Icons.ondemand_video_rounded,
+                  label: s['nav_youtube'] ?? 'YouTube',
+                  selected:
+                      ui.section == DriveSection.youtube && !ui.isSearching,
+                  onTap: () {
+                    ui.clearSearch();
+                    ui.clearSelection();
+                    ui.setSection(DriveSection.youtube);
+                    _closeDrawerIfOpen(context);
+                  },
+                ),
                 const Spacer(),
                 AccountFooter(
                   onBeforeAccountSwitch: () => _closeDrawerIfOpen(context),

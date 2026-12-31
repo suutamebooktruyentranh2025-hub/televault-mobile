@@ -21,10 +21,12 @@ import kotlin.math.roundToInt
 class MainActivity : FlutterFragmentActivity() {
     private val thumbExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var ytDlpPlatform: YtDlpPlatform? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         TvencPlatform(this, flutterEngine.dartExecutor.binaryMessenger)
+        ytDlpPlatform = YtDlpPlatform(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "com.televault.televault/video_thumbnail",
@@ -48,6 +50,8 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onDestroy() {
+        ytDlpPlatform?.dispose()
+        ytDlpPlatform = null
         thumbExecutor.shutdownNow()
         super.onDestroy()
     }

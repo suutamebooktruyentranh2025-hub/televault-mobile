@@ -220,6 +220,10 @@ class _DriveTopBarState extends State<DriveTopBar> {
           Icons.offline_pin_rounded,
           s['downloads_title'] ?? 'Library',
         ),
+      DriveSection.youtube => (
+          Icons.ondemand_video_rounded,
+          s['youtube_title'] ?? 'YouTube',
+        ),
       DriveSection.settings => (
           Icons.settings_rounded,
           s['settings_title'] ?? 'Settings',

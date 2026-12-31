@@ -165,6 +165,7 @@ class ChannelService {
     final id = msg['id'] as int;
     switch (content?['@type']) {
       case 'messageDocument':
+      case 'messageVideo':
         final caption = (content!['caption'] as Map<String, dynamic>?)?['text'] as String? ?? '';
         return decodeCaption(id, caption);
       case 'messageText':
@@ -181,9 +182,17 @@ class ChannelService {
 
   int? tdFileIdFromMessage(Map<String, dynamic> msg) {
     final content = msg['content'] as Map<String, dynamic>?;
-    if (content?['@type'] != 'messageDocument') return null;
-    final doc = content!['document'] as Map<String, dynamic>?;
-    final file = doc?['document'] as Map<String, dynamic>?;
+    final type = content?['@type'];
+    final Map<String, dynamic>? file;
+    if (type == 'messageDocument') {
+      final doc = content!['document'] as Map<String, dynamic>?;
+      file = doc?['document'] as Map<String, dynamic>?;
+    } else if (type == 'messageVideo') {
+      final video = content!['video'] as Map<String, dynamic>?;
+      file = video?['video'] as Map<String, dynamic>?;
+    } else {
+      return null;
+    }
     final id = file?['id'];
     if (id is int) return id;
     if (id is num) return id.toInt();

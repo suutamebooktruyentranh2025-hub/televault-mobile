@@ -578,6 +578,20 @@ final class _VaultMenuContent extends StatelessWidget {
                           },
                         ),
                         _MenuAction(
+                          id: 'youtube',
+                          label: s['nav_youtube']!,
+                          icon: Icons.ondemand_video_outlined,
+                          selectedIcon: Icons.ondemand_video_rounded,
+                          selected: ui.section == DriveSection.youtube &&
+                              !ui.isSearching,
+                          onTap: () {
+                            onClose();
+                            ui.clearSearch();
+                            ui.clearSelection();
+                            ui.setSection(DriveSection.youtube);
+                          },
+                        ),
+                        _MenuAction(
                           id: 'settings',
                           label: s['nav_settings']!,
                           icon: Icons.settings_outlined,

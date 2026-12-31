@@ -8,6 +8,7 @@ import '../models/pending_transfer.dart';
 import '../models/reading_progress.dart';
 import '../models/video_player_preferences.dart';
 import '../models/vault_entry.dart';
+import '../models/youtube_sync_models.dart';
 import 'transfer_service.dart';
 import '../settings/app_settings.dart';
 import '../theme/theme_preset_ids.dart';
@@ -60,7 +61,7 @@ class IndexDb {
   static Future<IndexDb> open(DatabaseFactory factory, String path) async {
     final db = await factory.openDatabase(path,
         options: OpenDatabaseOptions(
-          version: 5,
+          version: 6,
           onCreate: (db, _) async {
             await _createSchema(db);
           },
@@ -94,6 +95,9 @@ class IndexDb {
             }
             if (oldVersion < 5) {
               await _createV5Schema(db);
+            }
+            if (oldVersion < 6) {
+              await _createV6Schema(db);
             }
           },
         ));
@@ -148,6 +152,36 @@ class IndexDb {
                 created_at TEXT NOT NULL
               )''');
     await _createV5Schema(db);
+    await _createV6Schema(db);
+  }
+
+  static Future<void> _createV6Schema(Database db) async {
+    await db.execute('''
+              CREATE TABLE IF NOT EXISTS youtube_playlists(
+                playlist_id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                author TEXT,
+                thumbnail_url TEXT,
+                dest_folder TEXT NOT NULL,
+                target_chat_id INTEGER NOT NULL,
+                preferred_quality INTEGER NOT NULL DEFAULT 1080,
+                encrypt_enabled INTEGER NOT NULL DEFAULT 0,
+                last_synced_at TEXT,
+                created_at TEXT NOT NULL
+              )''');
+    await db.execute('''
+              CREATE TABLE IF NOT EXISTS youtube_synced_videos(
+                playlist_id TEXT NOT NULL,
+                video_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                vault_path TEXT NOT NULL,
+                message_id INTEGER,
+                status TEXT NOT NULL,
+                error TEXT,
+                synced_at TEXT,
+                PRIMARY KEY(playlist_id, video_id)
+              )''');
   }
 
   static Future<void> _createV5Schema(Database db) async {
@@ -1389,5 +1423,106 @@ class IndexDb {
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+  }
+
+  Future<void> upsertYoutubePlaylist(YoutubePlaylistRecord record) async {
+    await _db.insert(
+      'youtube_playlists',
+      record.toRow(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<YoutubePlaylistRecord>> listYoutubePlaylists() async {
+    final rows = await _db.query(
+      'youtube_playlists',
+      orderBy: 'created_at DESC',
+    );
+    return rows.map(YoutubePlaylistRecord.fromRow).toList(growable: false);
+  }
+
+  Future<YoutubePlaylistRecord?> getYoutubePlaylist(String playlistId) async {
+    final rows = await _db.query(
+      'youtube_playlists',
+      where: 'playlist_id = ?',
+      whereArgs: [playlistId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return YoutubePlaylistRecord.fromRow(rows.first);
+  }
+
+  Future<void> deleteYoutubePlaylist(String playlistId) async {
+    await _db.transaction((tx) async {
+      await tx.delete(
+        'youtube_synced_videos',
+        where: 'playlist_id = ?',
+        whereArgs: [playlistId],
+      );
+      await tx.delete(
+        'youtube_playlists',
+        where: 'playlist_id = ?',
+        whereArgs: [playlistId],
+      );
+    });
+  }
+
+  Future<void> upsertYoutubeSyncedVideo(YoutubeSyncedVideoRecord record) async {
+    await _db.insert(
+      'youtube_synced_videos',
+      record.toRow(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<YoutubeSyncedVideoRecord>> listYoutubeSyncedVideos(
+    String playlistId,
+  ) async {
+    final rows = await _db.query(
+      'youtube_synced_videos',
+      where: 'playlist_id = ?',
+      whereArgs: [playlistId],
+      orderBy: 'synced_at DESC, video_id ASC',
+    );
+    return rows.map(YoutubeSyncedVideoRecord.fromRow).toList(growable: false);
+  }
+
+  Future<Set<String>> getSyncedYoutubeVideoIds(String playlistId) async {
+    final rows = await _db.query(
+      'youtube_synced_videos',
+      columns: ['video_id'],
+      where: 'playlist_id = ? AND status = ?',
+      whereArgs: [playlistId, YoutubeSyncedVideoStatus.synced.name],
+    );
+    return {for (final r in rows) r['video_id'] as String};
+  }
+
+  Future<({int synced, int failed, int skipped})> countYoutubeSyncedVideos(
+    String playlistId,
+  ) async {
+    final rows = await _db.rawQuery(
+      '''
+      SELECT status, COUNT(*) AS cnt
+      FROM youtube_synced_videos
+      WHERE playlist_id = ?
+      GROUP BY status
+      ''',
+      [playlistId],
+    );
+    var synced = 0;
+    var failed = 0;
+    var skipped = 0;
+    for (final r in rows) {
+      final cnt = (r['cnt'] as num?)?.toInt() ?? 0;
+      switch (r['status'] as String?) {
+        case 'synced':
+          synced = cnt;
+        case 'failed':
+          failed = cnt;
+        case 'skipped':
+          skipped = cnt;
+      }
+    }
+    return (synced: synced, failed: failed, skipped: skipped);
   }
 }

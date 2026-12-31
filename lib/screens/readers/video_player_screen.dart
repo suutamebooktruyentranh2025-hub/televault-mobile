@@ -200,7 +200,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         ..add(player.stream.track.listen((_) => _syncPlaybackState(player)))
         ..add(
           player.stream.error.listen((message) {
-            if (!mounted || message.isEmpty) return;
+            if (message.isEmpty) return;
+            debugPrint('[VideoPlayer] $message');
+            if (!mounted) return;
             setState(() {
               _error = message;
             });
@@ -457,7 +459,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                     textAlign: TextAlign.center,
                   ),
                   const SizedBox(height: 8),
-                  if (widget.streaming)
+                  if (widget.streaming) ...[
+                    Text(
+                      _error!,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 8),
                     Wrap(
                       alignment: WrapAlignment.center,
                       children: [
@@ -470,7 +482,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                           child: Text(settings.t('action_download')),
                         ),
                       ],
-                    )
+                    ),
+                  ]
                   else
                     Text(
                       _error!,

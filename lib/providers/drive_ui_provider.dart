@@ -2,7 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../models/vault_tree.dart';
 
-enum DriveSection { vault, tags, sharedVaults, transfers, downloads, settings }
+enum DriveSection { vault, tags, sharedVaults, transfers, downloads, youtube, settings }
 
 enum VaultViewMode { list, grid }
 

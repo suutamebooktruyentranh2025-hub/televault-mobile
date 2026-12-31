@@ -106,6 +106,10 @@ android {
                 // Fallback to debug keys only when no release signing config is provided.
                 signingConfigs.getByName("debug")
             }
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
         if (requestedTargetAbis != null) {
             configureEach {
@@ -117,9 +121,9 @@ android {
 }
 
 androidComponents {
-    // Compress .so libraries in debug APKs only to dramatically cut Wireless ADB
-    // transfer size while keeping release/profile uncompressed (Android 15+ 16KB mmap friendly).
-    onVariants(selector().withBuildType("debug")) { variant ->
+    // youtubedl-android requires native library extraction so libpython.zip.so
+    // and libffmpeg.zip.so are unpacked into nativeLibraryDir.
+    onVariants { variant ->
         variant.packaging.jniLibs.useLegacyPackaging.set(true)
     }
 }
@@ -130,4 +134,6 @@ flutter {
 
 dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
 }

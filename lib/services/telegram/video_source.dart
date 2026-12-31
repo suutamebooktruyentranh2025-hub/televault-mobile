@@ -185,7 +185,10 @@ class _Window {
           throw TimeoutException('Video stalled');
         }
         final file = await _send('getFile');
-        if (file['size'] != size) {
+        final reportedSize = (file['size'] as int? ?? 0) > 0
+            ? file['size'] as int
+            : (file['expected_size'] as int? ?? 0);
+        if (reportedSize > 0 && reportedSize != size) {
           throw const FormatException('Video size changed');
         }
         final local = file['local'] as Map;

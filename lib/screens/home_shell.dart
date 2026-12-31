@@ -35,6 +35,11 @@ import '../services/telegram/channel_service.dart';
 import '../services/telegram/video_source.dart';
 import '../services/transfer_service.dart';
 import '../services/vault_service.dart';
+import '../models/youtube_sync_models.dart';
+import '../services/youtube/media_muxer_platform.dart';
+import '../services/youtube/native_yt_dlp_engine.dart';
+import '../services/youtube/youtube_engine.dart';
+import '../services/youtube/youtube_sync_service.dart';
 import '../settings/app_settings.dart';
 import '../utils/cover_picker.dart';
 import '../utils/entry_name.dart';
@@ -67,6 +72,7 @@ import 'settings_screen.dart';
 import 'shared_vault_screen.dart';
 import 'tags_screen.dart';
 import 'transfers_screen.dart';
+import 'youtube_sync_screen.dart';
 
 class HomeShell extends StatefulWidget {
   const HomeShell({super.key});
@@ -84,6 +90,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   late final OfflineDownloadService _offlineService;
   late final OfflineThumbnailService _offlineThumbService;
   late final TvencKeyService _tvencKeyService;
+  late final YoutubeSyncService _youtubeSyncService;
 
   StreamSubscription<void>? _channelSub;
   StreamSubscription<List<SharedMediaFile>>? _shareSub;
@@ -133,6 +140,49 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
     _tvencKeyService.sessionRevision.addListener(_refreshTvencLockState);
     unawaited(_refreshTvencLockState());
+    _youtubeSyncService = YoutubeSyncService(
+      accountDb: session.accountDb,
+      engine: Platform.isAndroid
+          ? NativeYtDlpEngine.android()
+          : YoutubeExplodeEngine(),
+      muxer: const MethodChannelMediaMuxer(),
+      stagingRootProvider: () async => Directory(
+        p.join(session.boot.auth.databaseDirectory, 'youtube_staging'),
+      ),
+      resolveVault: (chatId) async {
+        if (chatId == session.primaryVaultChatId) {
+          return session.primaryVault ?? session.vault;
+        }
+        if (chatId == session.activeVaultChatId) {
+          return session.vault;
+        }
+        final owned = await _sharedVaultManager.openOwnedVault(
+          chatId,
+          session.queue,
+          legacyTdApi: session.boot.legacyTdApi,
+          botUploadPool: session.botUploadPool,
+        );
+        if (owned != null) return owned.vault;
+        return _sharedVaultManager.ensureWritableSharedVault(
+          chatId,
+          session.queue,
+          legacyTdApi: session.boot.legacyTdApi,
+          botUploadPool: session.botUploadPool,
+        );
+      },
+      resolveMasterSecret: (chatId) async {
+        if (!mounted) return null;
+        final ok = await ensureVaultPassphraseConfigured(
+          context,
+          keyService: _tvencKeyService,
+          primaryChatId: chatId,
+        );
+        if (!ok || !mounted) return null;
+        return _tvencKeyService.tryResolveMasterSecretForChat(chatId);
+      },
+      enableWakelock: Platform.isAndroid || Platform.isIOS,
+    );
+    unawaited(_youtubeSyncService.init());
     _offlineThumbService = OfflineThumbnailService(
       imageCache: PaintingBinding.instance.imageCache,
       td: session.boot.td,
@@ -261,6 +311,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _offlineService.dispose();
     _offlineThumbService.dispose();
     _tvencKeyService.dispose();
+    _youtubeSyncService.dispose();
     unawaited(_sharedVaultManager.dispose());
     _vaultProvider.dispose();
     _driveUi.dispose();
@@ -283,6 +334,55 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         ),
       ...sv.ownedExtraVaults,
     ];
+  }
+
+  List<YoutubeVaultOption> _youtubeVaultOptions(
+    SessionProvider session,
+    SharedVaultProvider sv,
+  ) {
+    final seen = <int>{};
+    final out = <YoutubeVaultOption>[];
+    for (final v in _ownedVaults(session, sv)) {
+      if (seen.add(v.chatId)) {
+        out.add(YoutubeVaultOption(
+          chatId: v.chatId,
+          title: v.title,
+          isShared: false,
+        ));
+      }
+    }
+    for (final v in sv.vaults.where((v) => v.canWrite)) {
+      if (seen.add(v.chatId)) {
+        out.add(YoutubeVaultOption(
+          chatId: v.chatId,
+          title: v.title,
+          isShared: true,
+        ));
+      }
+    }
+    return out;
+  }
+
+  Future<void> _openYoutubeFolder(int targetChatId, String folderPath) async {
+    final normalized = normalizeYoutubeDestFolder(folderPath);
+    FocusManager.instance.primaryFocus?.unfocus();
+    _driveUi.clearSearch();
+    _driveUi.clearSelection();
+    if (_sharedVaultProvider.vaults.any((v) => v.chatId == targetChatId)) {
+      _driveUi.setSection(DriveSection.sharedVaults);
+      await _sharedVaultProvider.openVault(targetChatId);
+      if (!mounted) return;
+      await _sharedVaultProvider.goTo(normalized);
+      await _sharedVaultProvider.refreshActiveVault();
+      return;
+    }
+    final session = context.read<SessionProvider>();
+    if (targetChatId != 0 && targetChatId != session.activeVaultChatId) {
+      await _switchOwnedVault(targetChatId);
+      if (!mounted) return;
+    }
+    _driveUi.setSection(DriveSection.vault);
+    await _vaultProvider.goTo(normalized);
   }
 
   void _bindActiveChannelListener(SessionProvider session) {
@@ -1435,12 +1535,25 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           VaultFilePart(messageId: entry.messageId, offset: 0, size: entry.size),
         ],
         resolve: (messageId) async {
-          final message = await vault.td.send({
-            '@type': 'getMessage', 'chat_id': vault.chatId, 'message_id': messageId,
-          });
-          final id = vault.channel.tdFileIdFromMessage(message);
-          if (id == null) throw const FormatException('Missing video document');
-          return id;
+          Object? lastError;
+          for (var attempt = 1; attempt <= 3; attempt++) {
+            try {
+              final message = await vault.td.send({
+                '@type': 'getMessage',
+                'chat_id': vault.chatId,
+                'message_id': messageId,
+              });
+              final id = vault.channel.tdFileIdFromMessage(message);
+              if (id != null) return id;
+              lastError = const FormatException('Missing video document');
+            } catch (e) {
+              lastError = e;
+            }
+            if (attempt < 3) {
+              await Future<void>.delayed(Duration(milliseconds: 400 * attempt));
+            }
+          }
+          throw lastError ?? const FormatException('Missing video document');
         },
       );
       if (entry.isEncrypted) {
@@ -1467,7 +1580,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         ),
       );
       return await navigator.push(route);
-    } catch (_) {
+    } catch (e) {
+      debugPrint('[VideoStream] Failed ${entry.name}: $e');
       hideLoading();
       key?.fillRange(0, key.length, 0);
       if (!mounted || closed) return null;
@@ -1746,6 +1860,18 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           DriveSection.downloads => DownloadsScreen(
               onOpenItem: _openOfflineItem,
             ),
+          DriveSection.youtube => YoutubeSyncScreen(
+              syncService: _youtubeSyncService,
+              vaultOptions: _youtubeVaultOptions(
+                session,
+                context.watch<SharedVaultProvider>(),
+              ),
+              defaultChatId:
+                  session.activeVaultChatId ?? session.primaryVaultChatId ?? 0,
+              onOpenFolder: (chatId, folderPath) =>
+                  unawaited(_openYoutubeFolder(chatId, folderPath)),
+              showHeader: false,
+            ),
           DriveSection.settings =>
             const SettingsScreen(showAppBar: false, showHeader: false),
         };
@@ -1758,6 +1884,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     if (ui.section == DriveSection.tags) return AppTabSettings.tabTags;
     if (ui.section == DriveSection.transfers) return AppTabSettings.tabTransfers;
     if (ui.section == DriveSection.downloads) return AppTabSettings.tabDownloads;
+    if (ui.section == DriveSection.youtube) return AppTabSettings.tabYoutube;
     if (ui.section == DriveSection.vault && isTrashOrInTrash(vp.currentFolder)) {
       return AppTabSettings.tabTrash;
     }
@@ -1788,6 +1915,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         ui.setSection(DriveSection.transfers);
       case AppTabSettings.tabDownloads:
         ui.setSection(DriveSection.downloads);
+      case AppTabSettings.tabYoutube:
+        ui.setSection(DriveSection.youtube);
       case AppTabSettings.tabSettings:
         ui.setSection(DriveSection.settings);
     }
@@ -1820,6 +1949,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     return Icon(switch (tabId) {
       AppTabSettings.tabDownloads =>
         selected ? Icons.offline_pin_rounded : Icons.offline_pin_outlined,
+      AppTabSettings.tabYoutube =>
+        selected ? Icons.ondemand_video_rounded : Icons.ondemand_video_outlined,
       AppTabSettings.tabVault =>
         selected ? Icons.home_rounded : Icons.home_outlined,
       AppTabSettings.tabShared =>
