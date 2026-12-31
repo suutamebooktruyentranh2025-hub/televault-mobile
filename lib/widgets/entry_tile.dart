@@ -103,32 +103,33 @@ class EntryTile extends StatelessWidget {
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap),
             )),
       ]),
-      trailing: PopupMenuButton<String>(
+      trailing: VaultMenuButton<String>(
+        title: entry.displayName,
         onSelected: onAction,
         itemBuilder: (context) {
           final s = context.read<AppSettingsProvider>().labels;
           return [
-            vaultPopupMenuItem(
+            AppSheetOption<String>(
               value: 'preview',
               icon: Icons.visibility_outlined,
               label: s['action_preview']!,
             ),
-            vaultPopupMenuItem(
+            AppSheetOption<String>(
               value: 'rename',
               icon: Icons.drive_file_rename_outline,
               label: s['action_rename']!,
             ),
-            vaultPopupMenuItem(
+            AppSheetOption<String>(
               value: 'move',
               icon: Icons.drive_file_move_outline,
               label: s['action_move']!,
             ),
-            vaultPopupMenuItem(
+            AppSheetOption<String>(
               value: 'save',
               icon: Icons.download_outlined,
               label: s['action_download']!,
             ),
-            vaultPopupMenuItem(
+            AppSheetOption<String>(
               value: 'delete',
               icon: Icons.delete_outline,
               label: s['action_trash']!,

@@ -499,6 +499,9 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: false,
+      constraints: const BoxConstraints(maxWidth: 960),
       backgroundColor: cs.surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(
@@ -1335,311 +1338,337 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
     final s = context.watch<AppSettingsProvider>().labels;
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.72;
-
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: maxHeight),
-      child: SafeArea(
-        top: false,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 22),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  margin: const EdgeInsets.only(bottom: 12),
-                  decoration: BoxDecoration(
-                    color: cs.outlineVariant.withValues(alpha: 0.7),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                ),
-              ),
-              Row(
-                children: [
-                  const AppIconBadge(
-                    icon: Icons.tune_rounded,
-                    size: 34,
-                    iconSize: 18,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      s['video_pro_settings_title']!,
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.close_rounded, size: 20),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => Navigator.of(context).pop(),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Divider(
-                height: 1,
-                color: cs.outlineVariant.withValues(
-                  alpha: AppUiTokens.hairlineAlpha,
-                ),
-              ),
-              const SizedBox(height: 14),
-              _SectionLabel(s['video_pro_section_gestures']!),
-              const SizedBox(height: 8),
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  color: cs.surfaceContainerLow,
-                  borderRadius: BorderRadius.circular(AppUiTokens.cardRadius),
-                  border: Border.all(
-                    color: cs.outlineVariant.withValues(alpha: 0.45),
-                  ),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _buildGestureRow<VideoHoldGestureAction>(
-                      context,
-                      dropdownKey: const ValueKey('video-pro-gesture-hold'),
-                      icon: Icons.touch_app_rounded,
-                      label: s['video_pro_gesture_hold_label']!,
-                      value: _prefs.holdAction,
-                      options: [
-                        (
-                          value: VideoHoldGestureAction.togglePlayPause,
-                          label: s['video_pro_action_toggle_play']!,
-                        ),
-                        (
-                          value: VideoHoldGestureAction.pauseWhileHolding,
-                          label: s['video_pro_action_pause_hold']!,
-                        ),
-                        (
-                          value: VideoHoldGestureAction.speed2x,
-                          label: s['video_pro_action_speed_2x']!,
-                        ),
-                        (
-                          value: VideoHoldGestureAction.off,
-                          label: s['video_pro_action_off']!,
-                        ),
-                      ],
-                      onChanged: (v) => _update(_prefs.copyWith(holdAction: v)),
-                    ),
-                    _hairline(cs),
-                    _buildGestureRow<VideoDoubleTapAction>(
-                      context,
-                      dropdownKey:
-                          const ValueKey('video-pro-gesture-double-tap'),
-                      icon: Icons.ads_click_rounded,
-                      label: s['video_pro_gesture_double_tap_label']!,
-                      value: _prefs.effectiveDoubleTapAction,
-                      options: [
-                        (
-                          value: VideoDoubleTapAction.seek,
-                          label: s['video_pro_action_seek_sides']!,
-                        ),
-                        (
-                          value: VideoDoubleTapAction.togglePlayPause,
-                          label: s['video_pro_action_toggle_play']!,
-                        ),
-                        (
-                          value: VideoDoubleTapAction.off,
-                          label: s['video_pro_action_off']!,
-                        ),
-                      ],
-                      onChanged: (v) =>
-                          _update(_prefs.copyWith(doubleTapAction: v)),
-                    ),
-                    _hairline(cs),
-                    _buildGestureRow<VideoVerticalSwipeAction>(
-                      context,
-                      dropdownKey:
-                          const ValueKey('video-pro-gesture-left-swipe'),
-                      icon: Icons.swipe_vertical_rounded,
-                      label: s['video_pro_gesture_left_label']!,
-                      value: _prefs.effectiveLeftSwipeAction,
-                      options: [
-                        (
-                          value: VideoVerticalSwipeAction.off,
-                          label: s['video_pro_action_off']!,
-                        ),
-                        (
-                          value: VideoVerticalSwipeAction.brightness,
-                          label: s['video_pro_action_brightness']!,
-                        ),
-                        (
-                          value: VideoVerticalSwipeAction.volume,
-                          label: s['video_pro_action_volume']!,
-                        ),
-                      ],
-                      onChanged: (v) =>
-                          _update(_prefs.copyWith(leftSwipeAction: v)),
-                    ),
-                    _hairline(cs),
-                    _buildGestureRow<VideoVerticalSwipeAction>(
-                      context,
-                      dropdownKey:
-                          const ValueKey('video-pro-gesture-right-swipe'),
-                      icon: Icons.swipe_vertical_rounded,
-                      label: s['video_pro_gesture_right_label']!,
-                      value: _prefs.effectiveRightSwipeAction,
-                      options: [
-                        (
-                          value: VideoVerticalSwipeAction.off,
-                          label: s['video_pro_action_off']!,
-                        ),
-                        (
-                          value: VideoVerticalSwipeAction.volume,
-                          label: s['video_pro_action_volume']!,
-                        ),
-                        (
-                          value: VideoVerticalSwipeAction.brightness,
-                          label: s['video_pro_action_brightness']!,
-                        ),
-                      ],
-                      onChanged: (v) =>
-                          _update(_prefs.copyWith(rightSwipeAction: v)),
-                    ),
-                    _hairline(cs),
-                    _buildGestureRow<VideoHorizontalSwipeAction>(
-                      context,
-                      dropdownKey:
-                          const ValueKey('video-pro-gesture-horizontal'),
-                      icon: Icons.swipe_rounded,
-                      label: s['video_pro_gesture_horizontal_label']!,
-                      value: _prefs.effectiveHorizontalSwipeAction,
-                      options: [
-                        (
-                          value: VideoHorizontalSwipeAction.seek,
-                          label: s['video_pro_action_scrub']!,
-                        ),
-                        (
-                          value: VideoHorizontalSwipeAction.off,
-                          label: s['video_pro_action_off']!,
-                        ),
-                      ],
-                      onChanged: (v) =>
-                          _update(_prefs.copyWith(horizontalSwipeAction: v)),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 14),
-              _SectionLabel(s['video_pro_section_speed']!),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  for (final speed in VideoPlayerPreferences.allowedSpeeds)
-                    _buildChoiceChip(
-                      context,
-                      key: ValueKey('video-pro-speed-$speed'),
-                      label: formatPlaybackSpeed(speed),
-                      selected: (_prefs.playbackSpeed - speed).abs() < 0.01,
-                      onSelected: () {
-                        widget.onSpeedChange(speed);
-                        _update(_prefs.copyWith(playbackSpeed: speed));
-                      },
-                    ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              _SectionLabel(s['video_pro_section_fit']!),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  for (final mode in VideoFitMode.values)
-                    _buildChoiceChip(
-                      context,
-                      key: ValueKey('video-pro-fit-${mode.storageKey}'),
-                      label: switch (mode) {
-                        VideoFitMode.contain => s['video_pro_fit_contain']!,
-                        VideoFitMode.cover => s['video_pro_fit_cover']!,
-                        VideoFitMode.fill => s['video_pro_fit_fill']!,
-                      },
-                      selected: _prefs.fitMode == mode,
-                      onSelected: () =>
-                          _update(_prefs.copyWith(fitMode: mode)),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              _SectionLabel(s['video_pro_section_seek_step']!),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  for (final step in VideoPlayerPreferences.allowedSeekSteps)
-                    _buildChoiceChip(
-                      context,
-                      label: '${step}s',
-                      selected: _prefs.seekStepSeconds == step,
-                      onSelected: () =>
-                          _update(_prefs.copyWith(seekStepSeconds: step)),
-                    ),
-                ],
-              ),
-              if (widget.state.audioTracks.isNotEmpty) ...[
-                const SizedBox(height: 14),
-                _SectionLabel(s['video_pro_section_audio']!),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final track in widget.state.audioTracks)
-                      _buildChoiceChip(
-                        context,
-                        label: track.label,
-                        selected: widget.state.activeAudioId == track.id,
-                        onSelected: () {
-                          widget.onSelectAudioTrack(track.id);
-                          Navigator.of(context).pop();
-                        },
-                      ),
-                  ],
-                ),
-              ],
-              if (widget.state.subtitleTracks.isNotEmpty) ...[
-                const SizedBox(height: 14),
-                _SectionLabel(s['video_pro_section_subtitle']!),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    _buildChoiceChip(
-                      context,
-                      label: s['video_pro_subtitle_off']!,
-                      selected: widget.state.activeSubtitleId == null,
-                      onSelected: () {
-                        widget.onSelectSubtitleTrack(null);
-                        Navigator.of(context).pop();
-                      },
-                    ),
-                    for (final track in widget.state.subtitleTracks)
-                      _buildChoiceChip(
-                        context,
-                        label: track.label,
-                        selected: widget.state.activeSubtitleId == track.id,
-                        onSelected: () {
-                          widget.onSelectSubtitleTrack(track.id);
-                          Navigator.of(context).pop();
-                        },
-                      ),
-                  ],
-                ),
-              ],
-            ],
-          ),
+    final landscape =
+        MediaQuery.orientationOf(context) == Orientation.landscape;
+    final gestures = <Widget>[
+      _SectionLabel(s['video_pro_section_gestures']!),
+      const SizedBox(height: 8),
+      DecoratedBox(
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(AppUiTokens.cardRadius),
+          border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
         ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _buildGestureRow<VideoHoldGestureAction>(
+              context,
+              dropdownKey: const ValueKey('video-pro-gesture-hold'),
+              icon: Icons.touch_app_rounded,
+              label: s['video_pro_gesture_hold_label']!,
+              value: _prefs.holdAction,
+              options: [
+                (
+                  value: VideoHoldGestureAction.speed2x,
+                  label: s['video_pro_action_speed_2x']!,
+                ),
+                (
+                  value: VideoHoldGestureAction.togglePlayPause,
+                  label: s['video_pro_action_toggle_play']!,
+                ),
+                (
+                  value: VideoHoldGestureAction.pauseWhileHolding,
+                  label: s['video_pro_action_pause_hold']!,
+                ),
+                (
+                  value: VideoHoldGestureAction.off,
+                  label: s['video_pro_action_off']!,
+                ),
+              ],
+              onChanged: (v) => _update(_prefs.copyWith(holdAction: v)),
+            ),
+            _hairline(cs),
+            _buildGestureRow<VideoDoubleTapAction>(
+              context,
+              dropdownKey: const ValueKey('video-pro-gesture-double-tap'),
+              icon: Icons.ads_click_rounded,
+              label: s['video_pro_gesture_double_tap_label']!,
+              value: _prefs.effectiveDoubleTapAction,
+              options: [
+                (
+                  value: VideoDoubleTapAction.togglePlayPause,
+                  label: s['video_pro_action_toggle_play']!,
+                ),
+                (
+                  value: VideoDoubleTapAction.seek,
+                  label: s['video_pro_action_seek_sides']!,
+                ),
+                (
+                  value: VideoDoubleTapAction.off,
+                  label: s['video_pro_action_off']!,
+                ),
+              ],
+              onChanged: (v) => _update(_prefs.copyWith(doubleTapAction: v)),
+            ),
+            _hairline(cs),
+            _buildGestureRow<VideoVerticalSwipeAction>(
+              context,
+              dropdownKey: const ValueKey('video-pro-gesture-left-swipe'),
+              icon: Icons.swipe_vertical_rounded,
+              label: s['video_pro_gesture_left_label']!,
+              value: _prefs.effectiveLeftSwipeAction,
+              options: [
+                (
+                  value: VideoVerticalSwipeAction.off,
+                  label: s['video_pro_action_off']!,
+                ),
+                (
+                  value: VideoVerticalSwipeAction.brightness,
+                  label: s['video_pro_action_brightness']!,
+                ),
+                (
+                  value: VideoVerticalSwipeAction.volume,
+                  label: s['video_pro_action_volume']!,
+                ),
+              ],
+              onChanged: (v) => _update(_prefs.copyWith(leftSwipeAction: v)),
+            ),
+            _hairline(cs),
+            _buildGestureRow<VideoVerticalSwipeAction>(
+              context,
+              dropdownKey: const ValueKey('video-pro-gesture-right-swipe'),
+              icon: Icons.swipe_vertical_rounded,
+              label: s['video_pro_gesture_right_label']!,
+              value: _prefs.effectiveRightSwipeAction,
+              options: [
+                (
+                  value: VideoVerticalSwipeAction.off,
+                  label: s['video_pro_action_off']!,
+                ),
+                (
+                  value: VideoVerticalSwipeAction.volume,
+                  label: s['video_pro_action_volume']!,
+                ),
+                (
+                  value: VideoVerticalSwipeAction.brightness,
+                  label: s['video_pro_action_brightness']!,
+                ),
+              ],
+              onChanged: (v) => _update(_prefs.copyWith(rightSwipeAction: v)),
+            ),
+            _hairline(cs),
+            _buildGestureRow<VideoHorizontalSwipeAction>(
+              context,
+              dropdownKey: const ValueKey('video-pro-gesture-horizontal'),
+              icon: Icons.swipe_rounded,
+              label: s['video_pro_gesture_horizontal_label']!,
+              value: _prefs.effectiveHorizontalSwipeAction,
+              options: [
+                (
+                  value: VideoHorizontalSwipeAction.seek,
+                  label: s['video_pro_action_scrub']!,
+                ),
+                (
+                  value: VideoHorizontalSwipeAction.off,
+                  label: s['video_pro_action_off']!,
+                ),
+              ],
+              onChanged: (v) =>
+                  _update(_prefs.copyWith(horizontalSwipeAction: v)),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 14),
+    ];
+    final playback = <Widget>[
+      _SectionLabel(s['video_pro_section_speed']!),
+      const SizedBox(height: 8),
+      Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          for (final speed in VideoPlayerPreferences.allowedSpeeds)
+            _buildChoiceChip(
+              context,
+              key: ValueKey('video-pro-speed-$speed'),
+              label: formatPlaybackSpeed(speed),
+              selected: (_prefs.playbackSpeed - speed).abs() < 0.01,
+              onSelected: () {
+                widget.onSpeedChange(speed);
+                _update(_prefs.copyWith(playbackSpeed: speed));
+              },
+            ),
+        ],
+      ),
+      const SizedBox(height: 14),
+      _SectionLabel(s['video_pro_section_fit']!),
+      const SizedBox(height: 8),
+      Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          for (final mode in VideoFitMode.values)
+            _buildChoiceChip(
+              context,
+              key: ValueKey('video-pro-fit-${mode.storageKey}'),
+              label: switch (mode) {
+                VideoFitMode.contain => s['video_pro_fit_contain']!,
+                VideoFitMode.cover => s['video_pro_fit_cover']!,
+                VideoFitMode.fill => s['video_pro_fit_fill']!,
+              },
+              selected: _prefs.fitMode == mode,
+              onSelected: () => _update(_prefs.copyWith(fitMode: mode)),
+            ),
+        ],
+      ),
+      const SizedBox(height: 14),
+      _SectionLabel(s['video_pro_section_seek_step']!),
+      const SizedBox(height: 8),
+      Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          for (final step in VideoPlayerPreferences.allowedSeekSteps)
+            _buildChoiceChip(
+              context,
+              label: '${step}s',
+              selected: _prefs.seekStepSeconds == step,
+              onSelected: () => _update(_prefs.copyWith(seekStepSeconds: step)),
+            ),
+        ],
+      ),
+      if (widget.state.audioTracks.isNotEmpty) ...[
+        const SizedBox(height: 14),
+        _SectionLabel(s['video_pro_section_audio']!),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final track in widget.state.audioTracks)
+              _buildChoiceChip(
+                context,
+                label: track.label,
+                selected: widget.state.activeAudioId == track.id,
+                onSelected: () {
+                  widget.onSelectAudioTrack(track.id);
+                  Navigator.of(context).pop();
+                },
+              ),
+          ],
+        ),
+      ],
+      if (widget.state.subtitleTracks.isNotEmpty) ...[
+        const SizedBox(height: 14),
+        _SectionLabel(s['video_pro_section_subtitle']!),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            _buildChoiceChip(
+              context,
+              label: s['video_pro_subtitle_off']!,
+              selected: widget.state.activeSubtitleId == null,
+              onSelected: () {
+                widget.onSelectSubtitleTrack(null);
+                Navigator.of(context).pop();
+              },
+            ),
+            for (final track in widget.state.subtitleTracks)
+              _buildChoiceChip(
+                context,
+                label: track.label,
+                selected: widget.state.activeSubtitleId == track.id,
+                onSelected: () {
+                  widget.onSelectSubtitleTrack(track.id);
+                  Navigator.of(context).pop();
+                },
+              ),
+          ],
+        ),
+      ],
+    ];
+
+    Widget pane(List<Widget> children) => SingleChildScrollView(
+      primary: false,
+      padding: const EdgeInsets.only(top: 10, bottom: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: children,
+      ),
+    );
+
+    return SafeArea(
+      top: false,
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final split = landscape && bounds.maxWidth >= 620;
+          return ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: landscape ? 960 : 640,
+              maxHeight: bounds.maxHeight * (landscape ? 0.96 : 0.72),
+            ),
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(16, landscape ? 4 : 10, 16, 0),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (!landscape)
+                    Center(
+                      child: Container(
+                        width: 36,
+                        height: 4,
+                        margin: const EdgeInsets.only(bottom: 12),
+                        decoration: BoxDecoration(
+                          color: cs.outlineVariant.withValues(alpha: 0.7),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
+                    ),
+                  Row(
+                    children: [
+                      const AppIconBadge(
+                        icon: Icons.tune_rounded,
+                        size: 34,
+                        iconSize: 18,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          s['video_pro_settings_title']!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close_rounded, size: 20),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => Navigator.of(context).pop(),
+                      ),
+                    ],
+                  ),
+                  if (!landscape) const SizedBox(height: 10),
+                  Divider(
+                    height: 1,
+                    color: cs.outlineVariant.withValues(
+                      alpha: AppUiTokens.hairlineAlpha,
+                    ),
+                  ),
+                  Flexible(
+                    child: split
+                        ? Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(child: pane(gestures)),
+                              const SizedBox(width: 16),
+                              Expanded(child: pane(playback)),
+                            ],
+                          )
+                        : pane([...gestures, ...playback]),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
   }

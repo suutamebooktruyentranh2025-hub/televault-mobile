@@ -187,6 +187,9 @@ final class AppSurfaceCard extends StatelessWidget {
     this.margin = EdgeInsets.zero,
     this.backgroundColor,
     this.onTap,
+    this.expanded = true,
+    this.onHeaderTap,
+    this.headerKey,
   });
 
   final Widget child;
@@ -198,6 +201,9 @@ final class AppSurfaceCard extends StatelessWidget {
   final EdgeInsetsGeometry margin;
   final Color? backgroundColor;
   final VoidCallback? onTap;
+  final bool expanded;
+  final VoidCallback? onHeaderTap;
+  final Key? headerKey;
 
   @override
   Widget build(BuildContext context) {
@@ -205,64 +211,103 @@ final class AppSurfaceCard extends StatelessWidget {
     final ColorScheme cs = theme.colorScheme;
     final bool hasHeader =
         icon != null || title != null || subtitle != null || trailing != null;
+    final bool collapsible = onHeaderTap != null;
+
+    final Widget headerContent = Padding(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+      child: Row(
+        children: <Widget>[
+          if (icon != null) ...<Widget>[
+            AppIconBadge(icon: icon!),
+            const SizedBox(width: 12),
+          ],
+          if (title != null || subtitle != null)
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  if (title != null)
+                    Text(
+                      title!,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  if (subtitle != null) ...<Widget>[
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle!,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ],
+              ),
+            )
+          else
+            const Spacer(),
+          if (trailing != null) ...<Widget>[
+            const SizedBox(width: 8),
+            trailing!,
+          ],
+          if (collapsible) ...<Widget>[
+            const SizedBox(width: 8),
+            AnimatedRotation(
+              turns: expanded ? 0.5 : 0.0,
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              child: Icon(
+                Icons.expand_more_rounded,
+                size: 22,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
 
     final Widget body = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        if (hasHeader) ...<Widget>[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-            child: Row(
-              children: <Widget>[
-                if (icon != null) ...<Widget>[
-                  AppIconBadge(icon: icon!),
-                  const SizedBox(width: 12),
-                ],
-                if (title != null || subtitle != null)
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        if (title != null)
-                          Text(
-                            title!,
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w700,
-                            ),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        if (subtitle != null) ...<Widget>[
-                          const SizedBox(height: 2),
-                          Text(
-                            subtitle!,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: cs.onSurfaceVariant,
-                            ),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ],
-                      ],
-                    ),
-                  )
-                else
-                  const Spacer(),
-                if (trailing != null) ...<Widget>[
-                  const SizedBox(width: 8),
-                  trailing!,
-                ],
-              ],
-            ),
-          ),
-          Divider(
-            height: 1,
-            color: cs.outlineVariant.withValues(alpha: 0.3),
-          ),
-        ],
-        Padding(padding: padding, child: child),
+        if (hasHeader)
+          collapsible
+              ? Semantics(
+                  button: true,
+                  expanded: expanded,
+                  child: InkWell(
+                    key: headerKey,
+                    onTap: onHeaderTap,
+                    child: headerContent,
+                  ),
+                )
+              : headerContent,
+        AnimatedSize(
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.topCenter,
+          child: expanded
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (hasHeader)
+                      Divider(
+                        height: 1,
+                        color: cs.outlineVariant.withValues(alpha: 0.3),
+                      ),
+                    Padding(padding: padding, child: child),
+                  ],
+                )
+              : const SizedBox.shrink(),
+        ),
       ],
     );
 

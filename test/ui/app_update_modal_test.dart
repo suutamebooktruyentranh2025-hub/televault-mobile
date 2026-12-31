@@ -301,6 +301,14 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    final updatesHeader =
+        find.byKey(const ValueKey<String>('settings_section_header_updates'));
+    await tester.scrollUntilVisible(updatesHeader, 200, scrollable: find.byType(Scrollable).first);
+    await tester.ensureVisible(updatesHeader);
+    await tester.pumpAndSettle();
+    await tester.tap(updatesHeader);
+    await tester.pumpAndSettle();
+
     final autoSwitch = find.text('Tự động kiểm tra cập nhật');
     await tester.scrollUntilVisible(autoSwitch, 200, scrollable: find.byType(Scrollable).first);
     await tester.ensureVisible(autoSwitch);
@@ -358,6 +366,14 @@ void main() {
         child: const MaterialApp(home: SettingsScreen(showAppBar: true)),
       ),
     );
+    await tester.pumpAndSettle();
+
+    final updatesHeader =
+        find.byKey(const ValueKey<String>('settings_section_header_updates'));
+    await tester.scrollUntilVisible(updatesHeader, 200, scrollable: find.byType(Scrollable).first);
+    await tester.ensureVisible(updatesHeader);
+    await tester.pumpAndSettle();
+    await tester.tap(updatesHeader);
     await tester.pumpAndSettle();
 
     final checkTile = find.text('Kiểm tra cập nhật');

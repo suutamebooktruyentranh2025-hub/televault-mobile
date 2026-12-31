@@ -137,7 +137,25 @@ void main() {
     await tester.pump();
 
     expect(find.byType(AppBar), findsOneWidget);
+
+    // Expand Appearance and Storage sections (collapsed by default)
+    await tester.tap(
+      find.byKey(const ValueKey<String>('settings_section_header_appearance')),
+    );
+    await tester.pumpAndSettle();
     expect(find.text(h.settings.t('settings_theme_system')), findsOneWidget);
+
+    final storageHeader =
+        find.byKey(const ValueKey<String>('settings_section_header_storage'));
+    await tester.scrollUntilVisible(
+      storageHeader,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(storageHeader);
+    await tester.pumpAndSettle();
+    await tester.tap(storageHeader);
+    await tester.pumpAndSettle();
     expect(find.text('/tmp/export'), findsOneWidget);
 
     final clearFinder = find.text(h.settings.t('settings_save_as_clear'));

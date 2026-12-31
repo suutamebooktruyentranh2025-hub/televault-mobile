@@ -99,17 +99,19 @@ void main() {
     final db = await IndexDb.open(databaseFactoryFfi, dbPath);
     try {
       final defaults = await db.getVideoPlayerPreferences();
+      expect(defaults.holdAction, VideoHoldGestureAction.speed2x);
+      expect(defaults.doubleTapAction, VideoDoubleTapAction.togglePlayPause);
       expect(defaults.brightnessGesture, isFalse);
       expect(defaults.volumeGesture, isFalse);
       expect(defaults.seekGesture, isTrue);
-      expect(defaults.doubleTapSeek, isTrue);
+      expect(defaults.doubleTapSeek, isFalse);
       expect(defaults.seekStepSeconds, 10);
       expect(defaults.playbackSpeed, 1.0);
       expect(defaults.fitMode, VideoFitMode.contain);
 
       final custom = defaults.copyWith(
-        holdAction: VideoHoldGestureAction.speed2x,
-        doubleTapAction: VideoDoubleTapAction.togglePlayPause,
+        holdAction: VideoHoldGestureAction.togglePlayPause,
+        doubleTapAction: VideoDoubleTapAction.seek,
         leftSwipeAction: VideoVerticalSwipeAction.volume,
         rightSwipeAction: VideoVerticalSwipeAction.brightness,
         seekStepSeconds: 15,
@@ -118,6 +120,13 @@ void main() {
       );
       await db.setVideoPlayerPreferences(custom);
       expect(await db.getVideoPlayerPreferences(), custom);
+
+      final emptyJson = VideoPlayerPreferences.fromJson(const {});
+      expect(emptyJson.holdAction, VideoHoldGestureAction.speed2x);
+      expect(
+        emptyJson.effectiveDoubleTapAction,
+        VideoDoubleTapAction.togglePlayPause,
+      );
 
       // Legacy bool JSON backward compatibility.
       final legacy = VideoPlayerPreferences.fromJson(const {
@@ -130,7 +139,7 @@ void main() {
       expect(legacy.effectiveRightSwipeAction, VideoVerticalSwipeAction.off);
       expect(legacy.effectiveHorizontalSwipeAction, VideoHorizontalSwipeAction.off);
       expect(legacy.effectiveDoubleTapAction, VideoDoubleTapAction.seek);
-      expect(legacy.holdAction, VideoHoldGestureAction.togglePlayPause);
+      expect(legacy.holdAction, VideoHoldGestureAction.speed2x);
     } finally {
       await db.close();
       await deleteTestDb(dbPath);
@@ -138,10 +147,11 @@ void main() {
   });
 
   testWidgets(
-    'default prefs ignore vertical brightness/volume swipes but allow double-tap seek',
+    'default prefs ignore vertical swipes, double-tap toggles play/pause, and hold speeds up to 2x',
     (tester) async {
       final seeks = <Duration>[];
       final volumes = <double>[];
+      var toggleCount = 0;
       var prefs = const VideoPlayerPreferences();
 
       await tester.pumpWidget(
@@ -150,6 +160,7 @@ void main() {
           onPrefsChanged: (next) => prefs = next,
           onSeek: seeks.add,
           onVolumeChange: volumes.add,
+          onTogglePlay: () => toggleCount++,
         ),
       );
       await tester.pump();
@@ -165,14 +176,89 @@ void main() {
       await tester.pump();
       expect(find.textContaining('Ánh sáng'), findsNothing);
 
-      // Double-tap right side -> seeks +10s (30s -> 40s)
+      // Double-tap -> toggles play/pause (YouTube-style default)
       await tester.tapAt(const Offset(500, 180));
       await tester.pump(const Duration(milliseconds: 50));
       await tester.tapAt(const Offset(500, 180));
       await tester.pumpAndSettle();
-      expect(seeks, contains(const Duration(seconds: 40)));
+      expect(toggleCount, 1);
+      expect(seeks, isEmpty);
+
+      // Long-press hold -> speeds up to 2.0x and restores 1.0x on release
+      final hold = await tester.startGesture(const Offset(180, 120));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(prefs.playbackSpeed, 2.0);
+      expect(find.byKey(const ValueKey('video-pro-hold-pill')), findsOneWidget);
+      await hold.up();
+      await tester.pumpAndSettle();
+      expect(prefs.playbackSpeed, 1.0);
+      expect(find.byKey(const ValueKey('video-pro-hold-pill')), findsNothing);
     },
   );
+
+  testWidgets('short landscape settings scroll inside display cutouts', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(640, 300);
+    tester.view.padding = const FakeViewPadding(left: 48, right: 20, bottom: 16);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(buildOverlayHarness(
+      prefs: const VideoPlayerPreferences(),
+      size: const Size(640, 300),
+      onPrefsChanged: (_) {},
+      onSeek: (_) {},
+      onVolumeChange: (_) {},
+    ));
+    await tester.tap(find.byKey(const ValueKey('video-pro-settings-btn')));
+    await tester.pumpAndSettle();
+    final sheet = tester.getRect(find.byType(BottomSheet));
+    expect(sheet.left, greaterThanOrEqualTo(48));
+    expect(sheet.right, lessThanOrEqualTo(620));
+    final last = find.text('Tiếng Việt');
+    await tester.ensureVisible(last);
+    await tester.pumpAndSettle();
+    expect(last.hitTestable(), findsOneWidget);
+    final close = find.byIcon(Icons.close_rounded);
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('settings reflow on rotation and keep close reachable', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
+    var prefs = const VideoPlayerPreferences();
+    await tester.pumpWidget(buildOverlayHarness(
+      prefs: prefs,
+      size: const Size(390, 844),
+      onPrefsChanged: (value) => prefs = value,
+      onSeek: (_) {},
+      onVolumeChange: (_) {},
+    ));
+    await tester.tap(find.byKey(const ValueKey('video-pro-settings-btn')));
+    await tester.pumpAndSettle();
+    final hold = find.byKey(const ValueKey('video-pro-gesture-hold'));
+    final speed = find.byKey(const ValueKey('video-pro-speed-1.5'));
+    final close = find.byIcon(Icons.close_rounded);
+    expect(tester.getTopLeft(speed).dy, greaterThan(tester.getBottomLeft(hold).dy));
+    tester.view.physicalSize = const Size(844, 390);
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(speed).dx, greaterThan(tester.getTopRight(hold).dx));
+    expect(tester.getSize(find.byType(BottomSheet)).height, greaterThan(330));
+    await tester.tap(speed);
+    await tester.pumpAndSettle();
+    expect(prefs.playbackSpeed, 1.5);
+    await tester.ensureVisible(find.byKey(const ValueKey('video-pro-fit-cover')));
+    expect(close.hitTestable(), findsOneWidget);
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpAndSettle();
+    expect(tester.widget<ChoiceChip>(speed).selected, isTrue);
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'settings sheet enables brightness/volume gestures and updates speed & fit mode',
@@ -235,15 +321,17 @@ void main() {
   );
 
   testWidgets(
-    'screen lock hides controls, blocks double-tap seek, and unlocks via pill',
+    'screen lock hides controls, blocks double-tap, and unlocks via pill',
     (tester) async {
       final seeks = <Duration>[];
+      var toggleCount = 0;
       await tester.pumpWidget(
         buildOverlayHarness(
           prefs: const VideoPlayerPreferences(),
           onPrefsChanged: (_) {},
           onSeek: seeks.add,
           onVolumeChange: (_) {},
+          onTogglePlay: () => toggleCount++,
         ),
       );
       await tester.pump();
@@ -256,11 +344,12 @@ void main() {
         findsNothing,
       );
 
-      // Double-tap while locked must NOT seek
+      // Double-tap while locked must NOT toggle play/pause or seek
       await tester.tapAt(const Offset(500, 180));
       await tester.pump(const Duration(milliseconds: 50));
       await tester.tapAt(const Offset(500, 180));
       await tester.pump();
+      expect(toggleCount, 0);
       expect(seeks, isEmpty);
 
       // Unlock pill visible and tapping it restores controls
@@ -404,7 +493,10 @@ void main() {
       final volumes = <double>[];
       await tester.pumpWidget(
         buildOverlayHarness(
-          prefs: const VideoPlayerPreferences(volumeGesture: true),
+          prefs: const VideoPlayerPreferences(
+            volumeGesture: true,
+            doubleTapAction: VideoDoubleTapAction.seek,
+          ),
           onPrefsChanged: (_) {},
           onSeek: (_) {},
           onVolumeChange: volumes.add,
@@ -489,6 +581,28 @@ void main() {
       await hold2.up();
       await tester.pumpAndSettle();
       expect(toggleCount, 2); // resumed on release
+
+      // 3. speed2x: speeds up to 2.0x while holding, restores previous speed on release
+      var speedPrefs = const VideoPlayerPreferences(
+        holdAction: VideoHoldGestureAction.speed2x,
+      );
+      await tester.pumpWidget(
+        buildOverlayHarness(
+          prefs: speedPrefs,
+          onPrefsChanged: (next) => speedPrefs = next,
+          onSeek: (_) {},
+          onVolumeChange: (_) {},
+        ),
+      );
+      await tester.pump();
+      final hold3 = await tester.startGesture(const Offset(180, 120));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(speedPrefs.playbackSpeed, 2.0);
+      expect(find.byKey(const ValueKey('video-pro-hold-pill')), findsOneWidget);
+      await hold3.up();
+      await tester.pumpAndSettle();
+      expect(speedPrefs.playbackSpeed, 1.0);
+      expect(find.byKey(const ValueKey('video-pro-hold-pill')), findsNothing);
     },
   );
 }

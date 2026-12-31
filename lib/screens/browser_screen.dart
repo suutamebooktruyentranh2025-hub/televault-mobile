@@ -423,7 +423,8 @@ class _BrowserScreenState extends State<BrowserScreen> {
   }) {
     final inTrash = isTrashFolder(folderPath) || isInTrash(folderPath);
     final s = context.read<AppSettingsProvider>().labels;
-    return PopupMenuButton<String>(
+    return VaultMenuButton<String>(
+      title: folderPath.split('/').lastWhere((part) => part.isNotEmpty, orElse: () => folderPath),
       padding: overlay ? EdgeInsets.zero : const EdgeInsets.all(8.0),
       constraints: overlay ? const BoxConstraints(minWidth: 28, minHeight: 28) : null,
       style: overlay
@@ -437,45 +438,45 @@ class _BrowserScreenState extends State<BrowserScreen> {
       onSelected: (a) => _onFolderAction(context, folderPath, a),
       itemBuilder: (_) => inTrash
           ? [
-              vaultPopupMenuItem(
+              AppSheetOption<String>(
                 value: 'restore',
                 icon: Icons.restore_from_trash_outlined,
                 label: s['action_restore']!,
               ),
-              vaultPopupMenuItem(
+              AppSheetOption<String>(
                 value: 'delete',
                 icon: Icons.delete_forever_outlined,
                 label: s['action_delete_forever']!,
               ),
             ]
           : [
-              vaultPopupMenuItem(
+              AppSheetOption<String>(
                 value: 'save',
                 icon: Icons.download_outlined,
                 label: s['action_save_folder']!,
               ),
               if (widget.onPinFolderOffline != null)
-                vaultPopupMenuItem(
+                AppSheetOption<String>(
                   value: 'pin_folder_offline',
                   icon: Icons.offline_pin_outlined,
                   label: s['action_pin_folder_offline']!,
                 ),
-              vaultPopupMenuItem(
+              AppSheetOption<String>(
                 value: 'tags',
                 icon: Icons.label_outline,
                 label: s['action_tags']!,
               ),
-              vaultPopupMenuItem(
+              AppSheetOption<String>(
                 value: 'rename',
                 icon: Icons.drive_file_rename_outline,
                 label: s['action_rename']!,
               ),
-              vaultPopupMenuItem(
+              AppSheetOption<String>(
                 value: 'move',
                 icon: Icons.drive_file_move_outline,
                 label: s['action_move']!,
               ),
-              vaultPopupMenuItem(
+              AppSheetOption<String>(
                 value: 'delete',
                 icon: Icons.delete_outline,
                 label: s['action_trash']!,

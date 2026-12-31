@@ -34,15 +34,15 @@ class SharedVaultScreen extends StatelessWidget {
     this.showHeader = true,
   });
 
-  List<PopupMenuEntry<String>> _readOnlyFileMenu(BuildContext context) {
+  List<AppSheetOption<String>> _readOnlyFileMenu(BuildContext context) {
     final s = context.read<AppSettingsProvider>().labels;
     return [
-      vaultPopupMenuItem(
+      AppSheetOption<String>(
         value: 'preview',
         icon: Icons.visibility_outlined,
         label: s['action_preview']!,
       ),
-      vaultPopupMenuItem(
+      AppSheetOption<String>(
         value: 'save',
         icon: Icons.download_outlined,
         label: s['action_download']!,
@@ -192,7 +192,8 @@ class SharedVaultScreen extends StatelessWidget {
                                 ],
                               ),
                             ),
-                            trailing: PopupMenuButton<String>(
+                            trailing: VaultMenuButton<String>(
+                              title: v.title,
                               icon: Icon(
                                 Icons.more_vert_rounded,
                                 color: cs.onSurfaceVariant,
@@ -201,7 +202,7 @@ class SharedVaultScreen extends StatelessWidget {
                                 if (action == 'hide') sv.hideVault(v.chatId);
                               },
                               itemBuilder: (_) => [
-                                vaultPopupMenuItem(
+                                AppSheetOption<String>(
                                   value: 'hide',
                                   icon: Icons.visibility_off_outlined,
                                   label: s['shared_vault_hide'] ?? 'Hide vault',

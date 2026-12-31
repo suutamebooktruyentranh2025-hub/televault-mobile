@@ -14,6 +14,7 @@ import '../utils/trash.dart';
 import 'app_breakpoints.dart';
 import 'app_ui_components.dart';
 import 'vault_search_history.dart';
+import 'vault_menu_items.dart';
 
 enum _VaultAction { covers, rescan }
 
@@ -496,11 +497,15 @@ class _DriveTopBarState extends State<DriveTopBar> {
                           ),
                         if (ui.section == DriveSection.vault &&
                             (showPrefetchCoversBtn || showRescanBtn))
-                          PopupMenuButton<_VaultAction>(
+                          VaultMenuButton<_VaultAction>(
                             key: const ValueKey('header-vault-actions'),
-                            tooltip: s['vault_more_actions'],
+                            title: s['vault_more_actions']!,
                             position: PopupMenuPosition.under,
                             borderRadius: BorderRadius.circular(18),
+                            tooltip: s['vault_more_actions'],
+                            icon: const Icon(Icons.more_vert_rounded, size: 22),
+                            style: compactIconStyle,
+                            padding: EdgeInsets.zero,
                             onSelected: (action) {
                               switch (action) {
                                 case _VaultAction.covers:
@@ -511,35 +516,21 @@ class _DriveTopBarState extends State<DriveTopBar> {
                             },
                             itemBuilder: (_) => [
                               if (showPrefetchCoversBtn)
-                                PopupMenuItem(
-                                  key: const ValueKey('header-prefetch-covers-btn'),
+                                AppSheetOption(
+                                  optionKey: const ValueKey('header-prefetch-covers-btn'),
                                   value: _VaultAction.covers,
                                   enabled: !widget.prefetchCoversRunning,
-                                  child: Row(
-                                    children: [
-                                      const Icon(Icons.photo_library_outlined, size: 19),
-                                      const SizedBox(width: 12),
-                                      Flexible(child: Text(s['cover_prefetch_button']!)),
-                                    ],
-                                  ),
+                                  icon: Icons.photo_library_outlined,
+                                  label: s['cover_prefetch_button']!,
                                 ),
                               if (showRescanBtn)
-                                PopupMenuItem(
-                                  key: const ValueKey('header-rescan-btn'),
+                                AppSheetOption(
+                                  optionKey: const ValueKey('header-rescan-btn'),
                                   value: _VaultAction.rescan,
-                                  child: Row(
-                                    children: [
-                                      const Icon(Icons.sync_rounded, size: 19),
-                                      const SizedBox(width: 12),
-                                      Flexible(child: Text(s['rescan_vault']!)),
-                                    ],
-                                  ),
+                                  icon: Icons.sync_rounded,
+                                  label: s['rescan_vault']!,
                                 ),
                             ],
-                            child: const SizedBox.square(
-                              dimension: 36,
-                              child: Icon(Icons.more_vert_rounded, size: 22),
-                            ),
                           ),
                       ],
                     ),

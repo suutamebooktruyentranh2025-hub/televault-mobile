@@ -38,7 +38,7 @@ enum VideoHoldGestureAction {
 
   static VideoHoldGestureAction fromStorageKey(
     String? raw, {
-    VideoHoldGestureAction fallback = VideoHoldGestureAction.togglePlayPause,
+    VideoHoldGestureAction fallback = VideoHoldGestureAction.speed2x,
   }) {
     for (final value in VideoHoldGestureAction.values) {
       if (value.storageKey == raw) return value;
@@ -59,7 +59,7 @@ enum VideoDoubleTapAction {
 
   static VideoDoubleTapAction fromStorageKey(
     String? raw, {
-    VideoDoubleTapAction fallback = VideoDoubleTapAction.seek,
+    VideoDoubleTapAction fallback = VideoDoubleTapAction.togglePlayPause,
   }) {
     for (final value in VideoDoubleTapAction.values) {
       if (value.storageKey == raw) return value;
@@ -115,8 +115,8 @@ enum VideoHorizontalSwipeAction {
 /// volume swipes OFF by default so accidental drags never disrupt playback.
 class VideoPlayerPreferences {
   const VideoPlayerPreferences({
-    this.holdAction = VideoHoldGestureAction.togglePlayPause,
-    this.doubleTapAction = VideoDoubleTapAction.seek,
+    this.holdAction = VideoHoldGestureAction.speed2x,
+    this.doubleTapAction = VideoDoubleTapAction.togglePlayPause,
     this.leftSwipeAction = VideoVerticalSwipeAction.off,
     this.rightSwipeAction = VideoVerticalSwipeAction.off,
     this.horizontalSwipeAction = VideoHorizontalSwipeAction.seek,
@@ -288,16 +288,18 @@ class VideoPlayerPreferences {
 
     final hold = VideoHoldGestureAction.fromStorageKey(
       json['holdAction'] as String?,
-      fallback: VideoHoldGestureAction.togglePlayPause,
+      fallback: VideoHoldGestureAction.speed2x,
     );
 
     final doubleTap = json.containsKey('doubleTapAction')
         ? VideoDoubleTapAction.fromStorageKey(
             json['doubleTapAction'] as String?,
           )
-        : ((json['doubleTapSeek'] as bool? ?? true)
-            ? VideoDoubleTapAction.seek
-            : VideoDoubleTapAction.off);
+        : json.containsKey('doubleTapSeek')
+            ? ((json['doubleTapSeek'] as bool? ?? false)
+                ? VideoDoubleTapAction.seek
+                : VideoDoubleTapAction.off)
+            : VideoDoubleTapAction.togglePlayPause;
 
     final left = json.containsKey('leftSwipeAction')
         ? VideoVerticalSwipeAction.fromStorageKey(

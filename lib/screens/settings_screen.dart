@@ -50,6 +50,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _saveAsDir;
   bool _paletteExpanded = false;
   bool _tabsExpanded = false;
+  final Set<String> _expandedSections = <String>{};
+
+  bool _isSectionExpanded(String id) => _expandedSections.contains(id);
+
+  void _toggleSection(String id) {
+    setState(() {
+      if (!_expandedSections.remove(id)) {
+        _expandedSections.add(id);
+      }
+    });
+  }
   bool? _tvencUnlocked;
   bool _biometricAvailable = false;
   bool _biometricEnabled = false;
@@ -311,8 +322,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final cs = theme.colorScheme;
     final snap = session.botPoolSnapshot;
     return AppSurfaceCard(
+      headerKey: const ValueKey<String>('settings_section_header_bot_pool'),
       icon: Icons.smart_toy_outlined,
       title: s['upload_boost_title']!,
+      expanded: _isSectionExpanded('bot_pool'),
+      onHeaderTap: () => _toggleSection('bot_pool'),
       padding: const EdgeInsets.all(12),
       child: _SettingsGroupBox(
         children: [
@@ -727,8 +741,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
               // 1. Appearance section
               AppSurfaceCard(
+                headerKey:
+                    const ValueKey<String>('settings_section_header_appearance'),
                 icon: Icons.palette_outlined,
                 title: s['settings_section_appearance']!,
+                expanded: _isSectionExpanded('appearance'),
+                onHeaderTap: () => _toggleSection('appearance'),
                 padding: const EdgeInsets.all(12),
                 child: _SettingsGroupBox(
                   children: [
@@ -983,8 +1001,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
               // 1b. Bottom tabs customization (Crawler Mobile style)
               AppSurfaceCard(
+                headerKey: const ValueKey<String>('settings_section_header_tabs'),
                 icon: Icons.tab_outlined,
                 title: s['settings_tabs_title']!,
+                expanded: _isSectionExpanded('tabs'),
+                onHeaderTap: () => _toggleSection('tabs'),
                 padding: const EdgeInsets.all(12),
                 child: _SettingsGroupBox(
                   children: [
@@ -1184,8 +1205,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
               // 2. Storage & Transfers section
               AppSurfaceCard(
+                headerKey:
+                    const ValueKey<String>('settings_section_header_storage'),
                 icon: Icons.storage_outlined,
                 title: s['settings_section_storage']!,
+                expanded: _isSectionExpanded('storage'),
+                onHeaderTap: () => _toggleSection('storage'),
                 padding: const EdgeInsets.all(12),
                 child: _SettingsGroupBox(
                   children: [
@@ -1362,8 +1387,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
               // 2b. Encrypted Video Security (TVENC1) section
               if (keyService != null) ...[
                 AppSurfaceCard(
+                  headerKey:
+                      const ValueKey<String>('settings_section_header_encryption'),
                   icon: Icons.enhanced_encryption_outlined,
                   title: s['tvenc_settings_title']!,
+                  expanded: _isSectionExpanded('encryption'),
+                  onHeaderTap: () => _toggleSection('encryption'),
                   padding: const EdgeInsets.all(12),
                   child: _SettingsGroupBox(
                     children: [
@@ -1516,8 +1545,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
               // 3. Account section
               AppSurfaceCard(
+                headerKey:
+                    const ValueKey<String>('settings_section_header_account'),
                 icon: Icons.manage_accounts_outlined,
                 title: s['settings_section_account']!,
+                expanded: _isSectionExpanded('account'),
+                onHeaderTap: () => _toggleSection('account'),
                 padding: const EdgeInsets.all(12),
                 child: _SettingsGroupBox(
                   children: [
@@ -1584,8 +1617,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
               // 4. Updates & Open Source section
               AppSurfaceCard(
+                headerKey:
+                    const ValueKey<String>('settings_section_header_updates'),
                 icon: Icons.system_update_alt_rounded,
                 title: s['update_section_title']!,
+                expanded: _isSectionExpanded('updates'),
+                onHeaderTap: () => _toggleSection('updates'),
                 padding: const EdgeInsets.all(12),
                 child: _SettingsGroupBox(
                   children: [

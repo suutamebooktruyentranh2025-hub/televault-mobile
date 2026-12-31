@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -102,11 +104,6 @@ class _VaultFolderPickerDialogState extends State<VaultFolderPickerDialog> {
     return [s['my_drive']!, ..._current.split('/').where((p) => p.isNotEmpty)];
   }
 
-  String _currentLabel(Map<String, String> s) {
-    if (_current == '/') return s['my_drive']!;
-    return _current.substring(0, _current.length - 1).split('/').last;
-  }
-
   List<String> _visibleSubfolders(FolderListing listing) {
     final exclude = widget.excludeFolder;
     if (exclude == null) return listing.folders;
@@ -130,83 +127,88 @@ class _VaultFolderPickerDialogState extends State<VaultFolderPickerDialog> {
     final listing = _loading ? const FolderListing([], []) : listFolder(_all, _current);
     final subfolders = _visibleSubfolders(listing);
     final theme = Theme.of(context);
+    final paths = _breadcrumbPaths();
+    final labels = _breadcrumbLabels(s);
+    final contentHeight = math.min(360.0, MediaQuery.sizeOf(context).height * 0.5);
 
     return AlertDialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
       title: Text(isMove ? s['pick_folder_move_title']! : s['pick_folder_title']!),
       content: SizedBox(
         width: 400,
-        height: 360,
+        height: contentHeight,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             VaultBreadcrumbBar(
               padding: EdgeInsets.zero,
               compactRootWhenDeep: false,
+              backTooltip: s['pick_folder_up'],
               overflowTooltip: s['breadcrumb_more_folders'],
+              onGoUp: paths.length > 1 ? () => _goTo(paths[paths.length - 2]) : null,
               items: [
-                for (var i = 0; i < _breadcrumbLabels(s).length; i++)
+                for (var i = 0; i < labels.length; i++)
                   VaultBreadcrumbItem(
-                    label: _breadcrumbLabels(s)[i],
-                    path: _breadcrumbPaths()[i],
+                    label: labels[i],
+                    path: paths[i],
                     icon: i == 0 ? Icons.cloud_outlined : null,
                     activeIcon: i == 0 ? Icons.cloud_rounded : null,
                   ),
               ],
               onSelectPath: _goTo,
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 8),
+            const Divider(height: 1),
+            const SizedBox(height: 4),
             Expanded(
               child: _loading
                   ? const Center(child: CircularProgressIndicator())
-                  : ListView(
-                      children: [
-                        Material(
-                          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-                          borderRadius: BorderRadius.circular(12),
-                          child: ListTile(
-                            leading: Icon(
-                              _current == '/' ? Icons.cloud_outlined : Icons.folder_outlined,
-                              color: theme.colorScheme.primary,
-                            ),
-                            title: Text(
-                              _currentLabel(s),
-                              style: const TextStyle(fontWeight: FontWeight.w600),
-                            ),
-                            trailing: FilledButton.tonal(
-                              onPressed: _canMoveHere ? () => Navigator.pop(context, _current) : null,
-                              child: Text(s['pick_folder_move_here']!),
-                            ),
-                          ),
-                        ),
-                        if (subfolders.isNotEmpty) ...[
-                          const SizedBox(height: 8),
-                          ...subfolders.map(
-                            (name) => ListTile(
-                              leading: const Icon(Icons.folder_outlined),
-                              title: Text(name),
-                              trailing: const Icon(Icons.chevron_right),
-                              onTap: () => _enter(name),
-                            ),
-                          ),
-                        ] else if (_current != '/') ...[
-                          const SizedBox(height: 24),
-                          Center(
+                  : subfolders.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
                             child: Text(
-                              s['pick_folder_empty']!,
+                              _current == '/'
+                                  ? s['pick_folder_empty_root']!
+                                  : s['pick_folder_empty']!,
+                              textAlign: TextAlign.center,
                               style: theme.textTheme.bodySmall?.copyWith(
                                 color: theme.colorScheme.onSurfaceVariant,
                               ),
                             ),
                           ),
-                        ],
-                      ],
-                    ),
+                        )
+                      : ListView.builder(
+                          itemCount: subfolders.length,
+                          itemBuilder: (context, index) {
+                            final name = subfolders[index];
+                            return ListTile(
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                              horizontalTitleGap: 12,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              leading: const Icon(Icons.folder_outlined),
+                              title: Text(
+                                name,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              trailing: const Icon(Icons.chevron_right),
+                              onTap: () => _enter(name),
+                            );
+                          },
+                        ),
             ),
           ],
         ),
       ),
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: Text(s['action_cancel']!)),
+        FilledButton(
+          onPressed: _canMoveHere ? () => Navigator.pop(context, _current) : null,
+          child: Text(s['pick_folder_move_here']!),
+        ),
       ],
     );
   }

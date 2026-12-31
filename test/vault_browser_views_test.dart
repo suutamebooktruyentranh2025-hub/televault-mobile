@@ -7,6 +7,39 @@ import 'package:televault/providers/app_settings_provider.dart';
 import 'package:televault/widgets/vault_browser_views.dart';
 
 void main() {
+  for (final grid in [false, true]) {
+    testWidgets('compact ${grid ? "grid" : "list"} menu slides up and dispatches once', (tester) async {
+      tester.view.physicalSize = const Size(390, 650);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final entry = VaultEntry(messageId: 7, path: '/Movie.mp4', size: 100,
+          sha256: '', mtime: DateTime.utc(2026));
+      final actions = <String>[];
+      final settings = AppSettingsProvider();
+      await tester.pumpWidget(ChangeNotifierProvider.value(
+        value: settings,
+        child: MaterialApp(home: Scaffold(body: SizedBox(
+          width: 190, height: 170,
+          child: grid
+              ? VaultFileGridTile(entry: entry, chatId: 10, selected: false,
+                  onTap: () {}, onSecondaryTapUp: (_) {}, onAction: actions.add)
+              : VaultFileListRow(entry: entry, selected: false,
+                  onTap: () {}, onSecondaryTapUp: (_) {}, onAction: actions.add),
+        ))),
+      ));
+      await tester.tap(find.byType(IconButton).first);
+      await tester.pumpAndSettle();
+      final sheet = find.byType(BottomSheet);
+      expect(sheet, findsOneWidget);
+      expect(tester.getBottomLeft(sheet).dy, closeTo(650, 1));
+      expect(find.descendant(of: sheet, matching: find.text('Movie.mp4')), findsOneWidget);
+      await tester.tap(find.text(settings.t('action_preview')));
+      await tester.pumpAndSettle();
+      expect(actions, ['preview']);
+      expect(sheet, findsNothing);
+    });
+  }
+
   testWidgets('VaultFolderListRow displays name with maxLines: 2 and bottom border', (tester) async {
     await tester.pumpWidget(
       MaterialApp(

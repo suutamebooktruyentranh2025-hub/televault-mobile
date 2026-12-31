@@ -460,6 +460,18 @@ void main() {
         .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
     await tester.pump();
 
+    final tabsHeader =
+        find.byKey(const ValueKey<String>('settings_section_header_tabs'));
+    await tester.scrollUntilVisible(
+      tabsHeader,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(tabsHeader);
+    await tester.pumpAndSettle();
+    await tester.tap(tabsHeader);
+    await tester.pumpAndSettle();
+
     final expandTile =
         find.byKey(const ValueKey<String>('settings_tabs_expand_tile'));
     await tester.scrollUntilVisible(

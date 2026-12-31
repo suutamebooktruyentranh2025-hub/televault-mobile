@@ -33,19 +33,19 @@ bool _isEntryPinnedOffline(BuildContext ctx, int messageId) {
   }
 }
 
-List<PopupMenuEntry<String>> fileMenuItems({
+List<AppSheetOption<String>> fileMenuItems({
   required bool inTrash,
   required Map<String, String> labels,
   bool isPinnedOffline = false,
 }) {
   if (inTrash) {
     return [
-      vaultPopupMenuItem(
+      AppSheetOption<String>(
         value: 'restore',
         icon: Icons.restore_from_trash_outlined,
         label: labels['action_restore']!,
       ),
-      vaultPopupMenuItem(
+      AppSheetOption<String>(
         value: 'delete',
         icon: Icons.delete_forever_outlined,
         label: labels['action_delete_forever']!,
@@ -53,39 +53,39 @@ List<PopupMenuEntry<String>> fileMenuItems({
     ];
   }
   return [
-    vaultPopupMenuItem(
+    AppSheetOption<String>(
       value: 'preview',
       icon: Icons.visibility_outlined,
       label: labels['action_preview']!,
     ),
     if (isPinnedOffline && labels.containsKey('action_unpin_offline'))
-      vaultPopupMenuItem(
+      AppSheetOption<String>(
         value: 'unpin_offline',
         icon: Icons.delete_outline_rounded,
         label: labels['action_unpin_offline']!,
       )
     else if (labels.containsKey('action_pin_offline'))
-      vaultPopupMenuItem(
+      AppSheetOption<String>(
         value: 'pin_offline',
         icon: Icons.offline_pin_outlined,
         label: labels['action_pin_offline']!,
       ),
-    vaultPopupMenuItem(
+    AppSheetOption<String>(
       value: 'rename',
       icon: Icons.drive_file_rename_outline,
       label: labels['action_rename']!,
     ),
-    vaultPopupMenuItem(
+    AppSheetOption<String>(
       value: 'move',
       icon: Icons.drive_file_move_outline,
       label: labels['action_move']!,
     ),
-    vaultPopupMenuItem(
+    AppSheetOption<String>(
       value: 'save',
       icon: Icons.download_outlined,
       label: labels['action_download']!,
     ),
-    vaultPopupMenuItem(
+    AppSheetOption<String>(
       value: 'delete',
       icon: Icons.delete_outline,
       label: labels['action_trash']!,
@@ -343,7 +343,7 @@ class VaultFileListRow extends StatelessWidget {
   final VoidCallback? onLongPress;
   final void Function(TapUpDetails details) onSecondaryTapUp;
   final void Function(String action) onAction;
-  final List<PopupMenuEntry<String>> Function(BuildContext context)? menuBuilder;
+  final List<AppSheetOption<String>> Function(BuildContext context)? menuBuilder;
   final int? chatId;
 
   const VaultFileListRow({
@@ -454,7 +454,8 @@ class VaultFileListRow extends StatelessWidget {
   }
 
   Widget _menuButton() {
-    return PopupMenuButton<String>(
+    return VaultMenuButton<String>(
+      title: entry.displayName,
       onSelected: onAction,
       itemBuilder: (ctx) =>
           menuBuilder?.call(ctx) ??
@@ -859,7 +860,7 @@ class VaultFileGridTile extends StatelessWidget {
   final VoidCallback? onLongPress;
   final void Function(TapUpDetails details) onSecondaryTapUp;
   final void Function(String action) onAction;
-  final List<PopupMenuEntry<String>> Function(BuildContext context)? menuBuilder;
+  final List<AppSheetOption<String>> Function(BuildContext context)? menuBuilder;
   final int? chatId;
   final CoverCacheService? coverService;
 
@@ -974,7 +975,8 @@ class VaultFileGridTile extends StatelessWidget {
                                     color: Colors.black.withValues(alpha: 0.48),
                                     shape: BoxShape.circle,
                                   ),
-                                  child: PopupMenuButton<String>(
+                                  child: VaultMenuButton<String>(
+                                    title: entry.displayName,
                                     padding: EdgeInsets.zero,
                                     icon: const Icon(
                                       Icons.more_vert_rounded,
@@ -1141,7 +1143,8 @@ class VaultFileGridTile extends StatelessWidget {
                         size: 22,
                         color: selected ? cs.primary : cs.onSurfaceVariant,
                       )
-                    : PopupMenuButton<String>(
+                    : VaultMenuButton<String>(
+                        title: entry.displayName,
                         onSelected: onAction,
                         itemBuilder: (ctx) =>
                             menuBuilder?.call(ctx) ??

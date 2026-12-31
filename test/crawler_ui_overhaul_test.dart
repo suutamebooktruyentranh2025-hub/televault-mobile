@@ -176,6 +176,12 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
     await tester.pump();
 
+    // Expand Appearance section (collapsed by default)
+    await tester.tap(
+      find.byKey(const ValueKey<String>('settings_section_header_appearance')),
+    );
+    await tester.pumpAndSettle();
+
     // Switch language to English
     await tester.tap(find.text('English'));
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
@@ -194,6 +200,19 @@ void main() {
     await tester.pump();
     expect(h.settings.themePreset, 'violet');
     expect(await h.db.getThemePreset(), 'violet');
+
+    // Expand Storage section (collapsed by default)
+    final storageHeader =
+        find.byKey(const ValueKey<String>('settings_section_header_storage'));
+    await tester.scrollUntilVisible(
+      storageHeader,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(storageHeader);
+    await tester.pumpAndSettle();
+    await tester.tap(storageHeader);
+    await tester.pumpAndSettle();
 
     // Change max concurrent transfers via showAppOptionsSheet
     final rowFinder = find.byKey(const ValueKey<String>('settings_max_concurrent_row'));

@@ -141,7 +141,8 @@ class MobileSelectionBar extends StatelessWidget {
                   onPressed: onToggleSelectAll,
                 ),
                 if (!inTrash && (onDownload != null || onPinOffline != null))
-                  PopupMenuButton<String>(
+                  VaultMenuButton<String>(
+                    title: settings.t('selection_count_items', {'count': '$count'}),
                     key: const ValueKey('mobile-selection-more'),
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(
@@ -158,13 +159,13 @@ class MobileSelectionBar extends StatelessWidget {
                     },
                     itemBuilder: (_) => [
                       if (onDownload != null)
-                        vaultPopupMenuItem(
+                        AppSheetOption<String>(
                           value: 'download',
                           icon: Icons.download_outlined,
                           label: s['action_download'] ?? 'Download',
                         ),
                       if (onPinOffline != null)
-                        vaultPopupMenuItem(
+                        AppSheetOption<String>(
                           value: 'pin_offline',
                           icon: Icons.offline_pin_outlined,
                           label: s['action_pin_offline'] ?? 'Download offline',
