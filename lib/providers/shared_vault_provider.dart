@@ -31,6 +31,7 @@ class SharedVaultProvider extends ChangeNotifier {
   SortDirection _sortDirection = SortDirection.ascending;
   bool _disposed = false;
   int _loadGeneration = 0;
+  Future<void>? _discoverFuture;
 
   StreamSubscription<void>? _changesSub;
 
@@ -45,7 +46,7 @@ class SharedVaultProvider extends ChangeNotifier {
     }
     // Auto-discover on init if not already discovered
     if (manager.discoveredVaults.isEmpty) {
-      discover();
+      _discoverFuture = discover();
     }
   }
 
@@ -132,18 +133,44 @@ class SharedVaultProvider extends ChangeNotifier {
     return crumbs;
   }
 
+  Future<void> ensureDiscovered() async {
+    final inFlight = _discoverFuture;
+    if (inFlight != null) {
+      await inFlight;
+      return;
+    }
+    if (manager.discoveredVaults.isEmpty) {
+      await discover();
+    }
+  }
+
   Future<void> discover() async {
-    _scanning = true;
-    _error = null;
-    notifyListeners();
+    final existing = _discoverFuture;
+    if (existing != null) {
+      await existing;
+      return;
+    }
+    final future = () async {
+      _scanning = true;
+      _error = null;
+      notifyListeners();
+      try {
+        await manager.discover();
+      } catch (e) {
+        if (!_disposed) _error = e.toString();
+      } finally {
+        if (!_disposed) {
+          _scanning = false;
+          notifyListeners();
+        }
+      }
+    }();
+    _discoverFuture = future;
     try {
-      await manager.discover();
-    } catch (e) {
-      if (!_disposed) _error = e.toString();
+      await future;
     } finally {
-      if (!_disposed) {
-        _scanning = false;
-        notifyListeners();
+      if (identical(_discoverFuture, future)) {
+        _discoverFuture = null;
       }
     }
   }

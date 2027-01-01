@@ -231,5 +231,77 @@ void main() {
       await tester.pump(const Duration(seconds: 4));
       expect(upCount, 1);
     });
+
+    testWidgets(
+      'portrait 16:9 expanded overlay keeps Play/Pause tappable and exposes loop toggle',
+      (tester) async {
+        var toggled = 0;
+        var prefs = const VideoPlayerPreferences();
+        const size = Size(360, 640);
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<AppSettingsProvider>.value(
+            value: settings,
+            child: MaterialApp(
+              home: Scaffold(
+                body: Align(
+                  alignment: Alignment.topCenter,
+                  child: AspectRatio(
+                    aspectRatio: 16 / 9,
+                    child: ProVideoControlsOverlay(
+                      title: 'Expanded Portrait Video',
+                      isFullscreen: false,
+                      state: const ProVideoPlaybackState(
+                        playing: false,
+                        buffering: false,
+                        position: Duration(seconds: 10),
+                        duration: Duration(seconds: 120),
+                        buffered: Duration(seconds: 40),
+                        volume: 100,
+                        speed: 1.0,
+                      ),
+                      preferences: prefs,
+                      onBack: () {},
+                      onTogglePlay: () => toggled++,
+                      onSeek: (_) {},
+                      onVolumeChange: (_) {},
+                      onSpeedChange: (_) {},
+                      onPreferencesChanged: (next) => prefs = next,
+                      onSelectAudioTrack: (_) {},
+                      onSelectSubtitleTrack: (_) {},
+                      onToggleOrientation: () {},
+                      onSwipeUpFullscreen: () {},
+                      onSwipeDownExit: () {},
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Play/Pause button must receive taps inside the compact 16:9 box.
+        final playBtn = find.byKey(const ValueKey('video-pro-play-pause-btn'));
+        expect(playBtn, findsOneWidget);
+        await tester.tap(playBtn);
+        await tester.pump();
+        expect(toggled, 1);
+
+        // Open settings sheet and toggle Loop Video.
+        await tester.tap(find.byKey(const ValueKey('video-pro-settings-btn')));
+        await tester.pumpAndSettle();
+        final loopSwitch = find.byKey(const ValueKey('video-pro-loop-switch'));
+        await tester.ensureVisible(loopSwitch);
+        await tester.pump();
+        await tester.tap(loopSwitch);
+        await tester.pumpAndSettle();
+        expect(prefs.loopVideo, isTrue);
+      },
+    );
   });
 }

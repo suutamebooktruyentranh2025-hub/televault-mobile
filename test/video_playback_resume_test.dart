@@ -129,7 +129,7 @@ void main() {
       );
     });
 
-    test('blocks clobbering saved progress with early 0..1499ms before resume settles', () {
+    test('blocks clobbering saved progress with early playback before resume settles', () {
       expect(
         shouldPersistPlaybackPosition(
           positionMs: 0,
@@ -149,6 +149,36 @@ void main() {
           userHasSeeked: false,
         ),
         isFalse,
+      );
+      expect(
+        shouldPersistPlaybackPosition(
+          positionMs: 3000,
+          durationMs: 120000,
+          pendingResumeMs: 45000,
+          resumeSettled: false,
+          userHasSeeked: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldPersistPlaybackPosition(
+          positionMs: 10000,
+          durationMs: 120000,
+          pendingResumeMs: 45000,
+          resumeSettled: false,
+          userHasSeeked: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldPersistPlaybackPosition(
+          positionMs: 44500,
+          durationMs: 120000,
+          pendingResumeMs: 45000,
+          resumeSettled: false,
+          userHasSeeked: false,
+        ),
+        isTrue,
       );
     });
 
@@ -201,6 +231,74 @@ void main() {
       expect(
         computePersistedPositionMs(positionMs: 10000, durationMs: 0),
         0,
+      );
+    });
+  });
+
+  group('shouldRecoverFromUnexpectedReset', () {
+    test('recovers when Android VideoOutput.Resize resets position to 0 during startup guard', () {
+      expect(
+        shouldRecoverFromUnexpectedReset(
+          targetResumeMs: 60000,
+          currentPositionMs: 0,
+          lastPositionMs: 60000,
+          durationMs: 240000,
+          userHasSeeked: false,
+          isCompleted: false,
+          withinStartupGuardWindow: true,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldRecoverFromUnexpectedReset(
+          targetResumeMs: 45000,
+          currentPositionMs: 320,
+          lastPositionMs: 0,
+          durationMs: 180000,
+          userHasSeeked: false,
+          isCompleted: false,
+          withinStartupGuardWindow: true,
+        ),
+        isTrue,
+      );
+    });
+
+    test('does not trigger outside guard window, after user seek, or on natural EOF loop', () {
+      expect(
+        shouldRecoverFromUnexpectedReset(
+          targetResumeMs: 60000,
+          currentPositionMs: 0,
+          lastPositionMs: 60000,
+          durationMs: 240000,
+          userHasSeeked: false,
+          isCompleted: false,
+          withinStartupGuardWindow: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldRecoverFromUnexpectedReset(
+          targetResumeMs: 60000,
+          currentPositionMs: 0,
+          lastPositionMs: 60000,
+          durationMs: 240000,
+          userHasSeeked: true,
+          isCompleted: false,
+          withinStartupGuardWindow: true,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldRecoverFromUnexpectedReset(
+          targetResumeMs: 10000,
+          currentPositionMs: 0,
+          lastPositionMs: 14500,
+          durationMs: 15000,
+          userHasSeeked: false,
+          isCompleted: false,
+          withinStartupGuardWindow: true,
+        ),
+        isFalse,
       );
     });
   });

@@ -1,6 +1,7 @@
 import Flutter
 import UIKit
 import AVFoundation
+import MediaPlayer
 import Security
 import LocalAuthentication
 import CommonCrypto
@@ -23,6 +24,97 @@ import CommonCrypto
       FlutterMethodChannel(name: "com.televault.televault/media_muxer",
                            binaryMessenger: registrar.messenger())
         .setMethodCallHandler(MediaMuxerHandler.handle)
+      let bgChannel = FlutterMethodChannel(name: "com.televault.televault/background_playback",
+                                           binaryMessenger: registrar.messenger())
+      BackgroundPlaybackHandler.channel = bgChannel
+      bgChannel.setMethodCallHandler(BackgroundPlaybackHandler.handle)
+    }
+  }
+}
+
+private enum BackgroundPlaybackHandler {
+  static weak var channel: FlutterMethodChannel?
+  static var commandsRegistered = false
+
+  static func registerCommandsIfNeeded() {
+    guard !commandsRegistered else { return }
+    commandsRegistered = true
+    let center = MPRemoteCommandCenter.shared()
+    center.playCommand.addTarget { _ in
+      DispatchQueue.main.async {
+        channel?.invokeMethod("mediaAction", arguments: ["action": "play"])
+      }
+      return .success
+    }
+    center.pauseCommand.addTarget { _ in
+      DispatchQueue.main.async {
+        channel?.invokeMethod("mediaAction", arguments: ["action": "pause"])
+      }
+      return .success
+    }
+    center.togglePlayPauseCommand.addTarget { _ in
+      DispatchQueue.main.async {
+        channel?.invokeMethod("mediaAction", arguments: ["action": "toggle"])
+      }
+      return .success
+    }
+    center.changePlaybackPositionCommand.addTarget { event in
+      guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
+        return .commandFailed
+      }
+      let posMs = max(0, Int64(posEvent.positionTime * 1000.0))
+      DispatchQueue.main.async {
+        channel?.invokeMethod("mediaAction", arguments: ["action": "seek:\(posMs)"])
+      }
+      return .success
+    }
+  }
+
+  static func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let session = AVAudioSession.sharedInstance()
+    switch call.method {
+    case "start", "update":
+      if call.method == "start" {
+        do {
+          try session.setCategory(.playback, mode: .moviePlayback)
+          try session.setActive(true)
+        } catch {
+          // Best-effort; do not crash playback.
+        }
+      }
+      registerCommandsIfNeeded()
+      let args = call.arguments as? [String: Any] ?? [:]
+      let title = (args["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "TeleVault"
+      let playing = (args["playing"] as? Bool) ?? true
+      let positionMs = (args["positionMs"] as? NSNumber)?.doubleValue ?? 0.0
+      let durationMs = (args["durationMs"] as? NSNumber)?.doubleValue ?? 0.0
+      var info: [String: Any] = [
+        MPMediaItemPropertyTitle: title,
+        MPMediaItemPropertyArtist: "TeleVault",
+        MPNowPlayingInfoPropertyElapsedPlaybackTime: positionMs / 1000.0,
+        MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
+      ]
+      if durationMs > 0 {
+        info[MPMediaItemPropertyPlaybackDuration] = durationMs / 1000.0
+      }
+      if let typed = args["artwork"] as? FlutterStandardTypedData,
+         let image = UIImage(data: typed.data) {
+        info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+      } else if let existing = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] {
+        info[MPMediaItemPropertyArtwork] = existing
+      }
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+      result(nil)
+    case "stop":
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+      do {
+        try session.setActive(false, options: .notifyOthersOnDeactivation)
+      } catch {
+        // Best-effort cleanup.
+      }
+      result(nil)
+    default:
+      result(FlutterMethodNotImplemented)
     }
   }
 }

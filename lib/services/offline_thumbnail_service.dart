@@ -176,6 +176,17 @@ class OfflineThumbnailService extends ChangeNotifier {
     _ramEncrypted.clear();
   }
 
+  /// Cancels any in-flight background Telegram thumbnail preview so foreground
+  /// video playback gets immediate TDLib priority.
+  Future<void> cancelActiveRemotePreview() async {
+    final preview = _activePreview;
+    if (preview == null) return;
+    _activePreview = null;
+    try {
+      await preview.dispose();
+    } catch (_) {}
+  }
+
   /// Synchronously returns cached thumbnail bytes if available and allowed.
   ///
   /// Always returns `null` for encrypted files while the vault is locked.
@@ -252,6 +263,39 @@ class OfflineThumbnailService extends ChangeNotifier {
     );
   }
 
+  Future<Uint8List?> _tryLoadPlainDiskCache(
+    String key, {
+    required bool isComic,
+  }) async {
+    final ram = _ramPlain[key];
+    if (ram != null) return ram;
+    final thumbFile = File(
+      p.join(_thumbRootDir, isComic ? '$key.cbz.thumb' : '$key.jpg'),
+    );
+    if (!thumbFile.existsSync()) return null;
+    try {
+      final bytes = await thumbFile.readAsBytes();
+      if (_disposed || bytes.isEmpty) return null;
+      if (isComic) {
+        _ramPlain[key] = bytes;
+        notifyListeners();
+        return bytes;
+      }
+      final valid = await _isImage(bytes);
+      final staleBlack = valid &&
+          !_retriedBlackKeys.contains(key) &&
+          await isMostlyBlackImage(bytes);
+      if (valid && !staleBlack && !_disposed) {
+        _rememberVideo(key, bytes, encrypted: false);
+        notifyListeners();
+        return bytes;
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
   Future<Uint8List?> _enqueue({
     required String key,
     required File? source,
@@ -262,6 +306,30 @@ class OfflineThumbnailService extends ChangeNotifier {
     PlaybackFrameCapturer? capture,
   }) async {
     final revision = isEncrypted ? _keyService.sessionRevision.value : null;
+    if (!isEncrypted && capture == null) {
+      final ram = _ramPlain[key];
+      if (ram != null) return ram;
+      final diskFile = File(
+        p.join(_thumbRootDir, isComic ? '$key.cbz.thumb' : '$key.jpg'),
+      );
+      if (diskFile.existsSync() && !_inFlight.containsKey(key)) {
+        final viewer = visible ?? () => true;
+        final viewers = [viewer];
+        final fastPending = _tryLoadPlainDiskCache(key, isComic: isComic);
+        _inFlight[key] = (
+          viewers: viewers,
+          playback: false,
+          revision: null,
+          result: fastPending,
+        );
+        final cached = await fastPending.whenComplete(() {
+          if (_inFlight[key]?.result == fastPending) {
+            _inFlight.remove(key);
+          }
+        });
+        if (cached != null) return cached;
+      }
+    }
     // A List/Grid handoff can have two subscribers for the same image.
     // Keep the job alive while any tile still needs it.
     final viewer = visible ?? () => true;

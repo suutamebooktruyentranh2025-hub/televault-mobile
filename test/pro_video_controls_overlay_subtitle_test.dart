@@ -71,11 +71,12 @@ void main() {
     await tester.tap(find.byTooltip('Playback settings'));
     await tester.pumpAndSettle();
 
-    final fontChip =
-        find.byKey(const ValueKey('video-sub-font-barlow_condensed'));
-    await tester.ensureVisible(fontChip);
+    final fontDropdown = find.byKey(const ValueKey('video-sub-font-dropdown'));
+    await tester.ensureVisible(fontDropdown);
     await tester.pump();
-    await tester.tap(fontChip);
+    await tester.tap(fontDropdown);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Barlow Condensed').last);
     await tester.pumpAndSettle();
     expect(prefs.subtitleFont, VideoSubtitleFont.barlowCondensed);
 

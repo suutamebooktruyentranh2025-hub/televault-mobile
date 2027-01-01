@@ -172,6 +172,8 @@ class VideoPlayerPreferences {
     this.fitMode = VideoFitMode.contain,
     this.subtitleFont = VideoSubtitleFont.system,
     this.subtitleFontSize = defaultSubtitleFontSize,
+    this.backgroundPlayback = false,
+    this.loopVideo = false,
     bool? brightnessGesture,
     bool? volumeGesture,
     bool? seekGesture,
@@ -214,6 +216,8 @@ class VideoPlayerPreferences {
   final VideoFitMode fitMode;
   final VideoSubtitleFont subtitleFont;
   final double subtitleFontSize;
+  final bool backgroundPlayback;
+  final bool loopVideo;
 
   final bool? _legacyBrightness;
   final bool? _legacyVolume;
@@ -285,6 +289,8 @@ class VideoPlayerPreferences {
     VideoFitMode? fitMode,
     VideoSubtitleFont? subtitleFont,
     double? subtitleFontSize,
+    bool? backgroundPlayback,
+    bool? loopVideo,
   }) {
     final nextStep = seekStepSeconds ?? this.seekStepSeconds;
     final rawSpeed = playbackSpeed ?? this.playbackSpeed;
@@ -331,6 +337,8 @@ class VideoPlayerPreferences {
       fitMode: fitMode ?? this.fitMode,
       subtitleFont: subtitleFont ?? this.subtitleFont,
       subtitleFontSize: nextSubSize,
+      backgroundPlayback: backgroundPlayback ?? this.backgroundPlayback,
+      loopVideo: loopVideo ?? this.loopVideo,
     );
   }
 
@@ -345,6 +353,8 @@ class VideoPlayerPreferences {
         'fitMode': fitMode.storageKey,
         'subtitleFont': subtitleFont.storageKey,
         'subtitleFontSize': subtitleFontSize,
+        'backgroundPlayback': backgroundPlayback,
+        'loopVideo': loopVideo,
       };
 
   factory VideoPlayerPreferences.fromJson(Map<String, dynamic> json) {
@@ -415,6 +425,8 @@ class VideoPlayerPreferences {
         json['subtitleFont'] as String?,
       ),
       subtitleFontSize: subSize,
+      backgroundPlayback: json['backgroundPlayback'] as bool? ?? false,
+      loopVideo: json['loopVideo'] as bool? ?? false,
     );
   }
 
@@ -432,7 +444,9 @@ class VideoPlayerPreferences {
             other.playbackSpeed == playbackSpeed &&
             other.fitMode == fitMode &&
             other.subtitleFont == subtitleFont &&
-            other.subtitleFontSize == subtitleFontSize);
+            other.subtitleFontSize == subtitleFontSize &&
+            other.backgroundPlayback == backgroundPlayback &&
+            other.loopVideo == loopVideo);
   }
 
   @override
@@ -447,5 +461,7 @@ class VideoPlayerPreferences {
         fitMode,
         subtitleFont,
         subtitleFontSize,
+        backgroundPlayback,
+        loopVideo,
       );
 }

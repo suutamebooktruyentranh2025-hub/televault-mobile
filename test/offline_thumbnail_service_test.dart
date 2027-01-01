@@ -1184,4 +1184,79 @@ void main() {
       expect(blackCalls, 1);
     },
   );
+
+  test(
+    'cached disk thumbnail resolves immediately without waiting behind slow uncached decode',
+    () async {
+      final ks = TvencKeyService(
+        storage: storage,
+        accountKeyScope: 'fast_disk_cache_test',
+      );
+      addTearDown(ks.dispose);
+      final slowStarted = Completer<void>();
+      final releaseSlow = Completer<void>();
+
+      final slowVideo = File(p.join(tempDir.path, 'slow.mp4'));
+      await slowVideo.writeAsBytes([1, 2, 3]);
+      final cachedVideo = File(p.join(tempDir.path, 'cached.mp4'));
+      await cachedVideo.writeAsBytes([4, 5, 6]);
+
+      // Pre-populate disk cache for video 2 (bright JPEG).
+      final cachedThumb = File(p.join(thumbDir.path, '1_2.jpg'));
+      await cachedThumb.parent.create(recursive: true);
+      await cachedThumb.writeAsBytes(_kSampleJpeg);
+
+      final svc = OfflineThumbnailService(
+        thumbRootDir: thumbDir.path,
+        keyService: ks,
+        frameCapturer: (uri) async {
+          if (uri.contains('slow.mp4')) {
+            slowStarted.complete();
+            await releaseSlow.future;
+          }
+          return _kSampleJpeg;
+        },
+      );
+      addTearDown(svc.dispose);
+
+      final slowRecord = OfflineFileRecord(
+        chatId: 1,
+        messageId: 1,
+        vaultTitle: 'V',
+        vaultPath: '/slow.mp4',
+        displayName: 'slow.mp4',
+        offlinePath: slowVideo.path,
+        size: 3,
+        sha256: '',
+        kind: ViewerKind.video,
+        downloadedAt: DateTime.utc(2027, 1, 1),
+      );
+      final cachedRecord = OfflineFileRecord(
+        chatId: 1,
+        messageId: 2,
+        vaultTitle: 'V',
+        vaultPath: '/cached.mp4',
+        displayName: 'cached.mp4',
+        offlinePath: cachedVideo.path,
+        size: 3,
+        sha256: '',
+        kind: ViewerKind.video,
+        downloadedAt: DateTime.utc(2027, 1, 1),
+      );
+
+      final slowFuture = svc.requestThumbnail(slowRecord);
+      await slowStarted.future;
+
+      // Video 2 must resolve immediately from disk cache while video 1 is still blocked!
+      final fastBytes = await svc.requestThumbnail(cachedRecord);
+      expect(fastBytes, equals(_kSampleJpeg));
+      expect(
+        svc.getCachedBytes(cachedRecord, isVaultUnlocked: false),
+        equals(_kSampleJpeg),
+      );
+
+      releaseSlow.complete();
+      expect(await slowFuture, equals(_kSampleJpeg));
+    },
+  );
 }

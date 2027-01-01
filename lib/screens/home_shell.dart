@@ -59,6 +59,7 @@ import '../widgets/crypto/vault_passphrase_dialog.dart';
 import '../widgets/drive_sidebar.dart';
 import '../widgets/drive_top_bar.dart';
 import '../widgets/drop_upload_overlay.dart';
+import '../widgets/readers/youtube_video_sheet_host.dart';
 import '../widgets/search_results_body.dart';
 import '../widgets/text_prompt_dialog.dart';
 import '../widgets/upload_activity_panel.dart';
@@ -206,6 +207,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       _syncWakelock(session.queue.hasActiveTasks);
     });
     _syncWakelock(session.queue.hasActiveTasks);
+    unawaited(_restoreLastActiveVault());
 
     if (Platform.isAndroid || Platform.isIOS) {
       _shareSub = ReceiveSharingIntent.instance.getMediaStream().listen((files) {
@@ -406,7 +408,24 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _driveUi.resetForVaultSwitch();
   }
 
-  Future<void> _switchOwnedVault(int chatId) async {
+  Future<void> _restoreLastActiveVault() async {
+    final session = context.read<SessionProvider>();
+    final savedChatId = await session.accountDb.getLastActiveVaultChatId();
+    if (!mounted ||
+        savedChatId == null ||
+        savedChatId == session.primaryVaultChatId ||
+        _switchGeneration != 0) {
+      return;
+    }
+    await _sharedVaultProvider.ensureDiscovered();
+    if (!mounted || _switchGeneration != 0) return;
+    final stillOwned = _sharedVaultProvider.ownedExtraVaults
+        .any((v) => v.chatId == savedChatId);
+    if (!stillOwned) return;
+    await _switchOwnedVault(savedChatId, persist: false);
+  }
+
+  Future<void> _switchOwnedVault(int chatId, {bool persist = true}) async {
     final session = context.read<SessionProvider>();
     final settings = context.read<AppSettingsProvider>();
     if (chatId == session.activeVaultChatId &&
@@ -420,6 +439,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         _prepareVaultSwitch();
         session.activatePrimaryVault();
         _bindActiveChannelListener(session);
+        if (persist) {
+          unawaited(session.accountDb.setLastActiveVaultChatId(chatId));
+        }
         await _vaultProvider.switchVault(
           session.accountDb,
           chatId: chatId,
@@ -455,6 +477,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           db: owned.db,
         );
         _bindActiveChannelListener(session);
+        if (persist) {
+          unawaited(session.accountDb.setLastActiveVaultChatId(chatId));
+        }
         await _vaultProvider.switchVault(
           owned.db,
           chatId: chatId,
@@ -1707,6 +1732,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
     _closeStream = stop;
     revision.addListener(onLock);
+    unawaited(_offlineThumbService.cancelActiveRemotePreview());
     try {
       final limit = await accountDb.getCacheLimitBytes();
       // TDLib includes partial files from other vaults and earlier sessions.
@@ -2520,45 +2546,43 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                     final active = _videoOverlay.activeSession;
                     if (active == null) return const SizedBox.shrink();
                     final mode = _videoOverlay.mode;
-                    final playerWidget = VideoPlayerScreen(
-                      key: ValueKey<String>(active.sessionId),
-                      chatId: active.chatId,
-                      entry: active.entry,
-                      mediaUri: active.mediaUri,
-                      streaming: active.streaming,
-                      localSourcePath: active.localSourcePath,
-                      thumbnailService: _offlineThumbService,
-                      progressDb: session.accountDb,
-                      displayTitle: active.displayTitle,
-                      externalSubtitles: active.externalSubtitles,
-                      onLoadExternalSubtitle: active.onLoadExternalSubtitle,
-                      siblingVideos: active.siblingVideos,
-                      onSelectSiblingVideo: active.onSelectSiblingVideo,
-                      presentationMode: mode,
+                    return YouTubeVideoSheetHost(
+                      mode: mode,
+                      compact: compact,
                       onMinimize: _videoOverlay.minimize,
                       onExpand: _videoOverlay.expand,
                       onEnterFullscreen: _videoOverlay.enterFullscreen,
                       onExitFullscreen: _videoOverlay.exitFullscreen,
-                      onClose: () => unawaited(_videoOverlay.close()),
-                      onStreamRecovery: active.onStreamRecovery != null
-                          ? (a) => unawaited(active.onStreamRecovery!(a))
-                          : null,
+                      builder: (context, expandProgress, onDragUpdate, onDragEnd) {
+                        return VideoPlayerScreen(
+                          key: ValueKey<String>(active.sessionId),
+                          chatId: active.chatId,
+                          entry: active.entry,
+                          mediaUri: active.mediaUri,
+                          streaming: active.streaming,
+                          localSourcePath: active.localSourcePath,
+                          thumbnailService: _offlineThumbService,
+                          progressDb: session.accountDb,
+                          displayTitle: active.displayTitle,
+                          externalSubtitles: active.externalSubtitles,
+                          onLoadExternalSubtitle: active.onLoadExternalSubtitle,
+                          siblingVideos: active.siblingVideos,
+                          onSelectSiblingVideo: active.onSelectSiblingVideo,
+                          presentationMode: mode,
+                          expandProgress: expandProgress,
+                          onPresentationDragUpdate: onDragUpdate,
+                          onPresentationDragEnd: onDragEnd,
+                          onMinimize: _videoOverlay.minimize,
+                          onExpand: _videoOverlay.expand,
+                          onEnterFullscreen: _videoOverlay.enterFullscreen,
+                          onExitFullscreen: _videoOverlay.exitFullscreen,
+                          onClose: () => unawaited(_videoOverlay.close()),
+                          onStreamRecovery: active.onStreamRecovery != null
+                              ? (a) => unawaited(active.onStreamRecovery!(a))
+                              : null,
+                        );
+                      },
                     );
-                    if (mode == VideoPresentationMode.mini) {
-                      final bottomOffset = compact
-                          ? (kBottomNavigationBarHeight +
-                              MediaQuery.paddingOf(context).bottom +
-                              12.0)
-                          : 16.0;
-                      return Positioned(
-                        left: compact ? 8 : null,
-                        right: compact ? 8 : 16,
-                        bottom: bottomOffset,
-                        width: compact ? null : 360,
-                        child: playerWidget,
-                      );
-                    }
-                    return Positioned.fill(child: playerWidget);
                   },
                 ),
               ],

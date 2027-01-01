@@ -321,4 +321,23 @@ void main() {
     td.overrideExpectedSize = null;
     await expectLater(source.read(2, 2), throwsFormatException);
   });
+
+  test('clears failed resolve future so subsequent read retries cleanly', () async {
+    var attempts = 0;
+    final retrying = TelegramVideoSource(
+      td: td,
+      resolve: (id) async {
+        attempts++;
+        if (attempts == 1) throw TdException(500, 'Transient cold start error');
+        return id;
+      },
+      size: 4,
+      parts: const [VaultFilePart(messageId: 1, offset: 0, size: 4)],
+    );
+    addTearDown(retrying.dispose);
+
+    await expectLater(retrying.read(0, 2), throwsA(isA<TdException>()));
+    expect(await retrying.read(0, 2), [0, 1]);
+    expect(attempts, 2);
+  });
 }

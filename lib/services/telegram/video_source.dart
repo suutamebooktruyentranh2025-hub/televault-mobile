@@ -65,7 +65,13 @@ class TelegramVideoSource {
     for (final part in _parts) {
       if (count == 0) break;
       if (offset >= part.offset + part.size) continue;
-      final id = await (_ids[part.messageId] ??= resolve(part.messageId));
+      final id = await (_ids[part.messageId] ??= resolve(part.messageId).catchError((
+        Object e,
+        StackTrace st,
+      ) {
+        _ids.remove(part.messageId);
+        Error.throwWithStackTrace(e, st);
+      }));
       if (closed()) throw StateError('Closed video');
       final windows = _clients[td] ??= {};
       final window = _files.putIfAbsent(id, () {
@@ -169,6 +175,7 @@ class _Window {
   ) async {
     final output = BytesBuilder(copy: false);
     var offset = start;
+    var transientErrors = 0;
     final timer = Stopwatch()..start();
     var wake = Completer<void>();
     final sub = td.updates.listen((event) {
@@ -184,7 +191,18 @@ class _Window {
         if (timer.elapsed > const Duration(seconds: 30)) {
           throw TimeoutException('Video stalled');
         }
-        final file = await _send('getFile');
+        final Map<String, dynamic> file;
+        try {
+          file = await _send('getFile');
+        } on TdException {
+          if (++transientErrors > 3 || closed()) rethrow;
+          await Future<void>.delayed(Duration(milliseconds: 350 * transientErrors));
+          continue;
+        } on TimeoutException {
+          if (++transientErrors > 3 || closed()) rethrow;
+          await Future<void>.delayed(Duration(milliseconds: 350 * transientErrors));
+          continue;
+        }
         final reportedSize = (file['size'] as int? ?? 0) > 0
             ? file['size'] as int
             : (file['expected_size'] as int? ?? 0);
@@ -202,12 +220,23 @@ class _Window {
               local['is_downloading_active'] != true;
         }
         cached = _owned ? downloaded : 0;
-        final prefix = complete
-            ? size - offset
-            : (await _send('getFileDownloadedPrefixSize', {
-                    'offset': offset,
-                  }))['size']
-                  as int;
+        final int prefix;
+        try {
+          prefix = complete
+              ? size - offset
+              : (await _send('getFileDownloadedPrefixSize', {
+                      'offset': offset,
+                    }))['size']
+                    as int;
+        } on TdException {
+          if (++transientErrors > 3 || closed()) rethrow;
+          await Future<void>.delayed(Duration(milliseconds: 350 * transientErrors));
+          continue;
+        } on TimeoutException {
+          if (++transientErrors > 3 || closed()) rethrow;
+          await Future<void>.delayed(Duration(milliseconds: 350 * transientErrors));
+          continue;
+        }
         if (closed()) throw StateError('Closed video');
         final path = local['path'] as String?;
         if (prefix > 0) {
@@ -260,12 +289,25 @@ class _Window {
           _start = offset;
           _end = offset + amount;
           _requested = true;
-          final response = await _send('downloadFile', {
-            'priority': reserve == null ? 24 : 1,
-            'offset': offset,
-            'limit': _end - offset,
-            'synchronous': false,
-          });
+          final Map<String, dynamic> response;
+          try {
+            response = await _send('downloadFile', {
+              'priority': reserve == null ? 24 : 1,
+              'offset': offset,
+              'limit': _end - offset,
+              'synchronous': false,
+            });
+          } on TdException {
+            _requested = false;
+            if (++transientErrors > 3 || closed()) rethrow;
+            await Future<void>.delayed(Duration(milliseconds: 350 * transientErrors));
+            continue;
+          } on TimeoutException {
+            _requested = false;
+            if (++transientErrors > 3 || closed()) rethrow;
+            await Future<void>.delayed(Duration(milliseconds: 350 * transientErrors));
+            continue;
+          }
           final state = response['local'] as Map?;
           if (state?['is_downloading_completed'] == true ||
               state?['is_downloading_active'] != false) {

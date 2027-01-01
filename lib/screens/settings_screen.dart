@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../models/video_player_preferences.dart';
 import '../providers/app_settings_provider.dart';
 import '../providers/app_update_provider.dart';
 import '../providers/session_provider.dart';
@@ -65,6 +66,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _biometricAvailable = false;
   bool _biometricEnabled = false;
   bool _biometricBusy = false;
+  bool _videoBackgroundPlayback = false;
+  bool _videoLoop = false;
+  VideoPlayerPreferences _videoPrefs = const VideoPlayerPreferences();
   TvencAutoLockPolicy _tvencPolicy = TvencAutoLockPolicy.after5Min;
 
   TvencKeyService? _resolveKeyService() {
@@ -198,12 +202,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       final cacheBytes = await db.getCacheLimitBytes();
       final saveAs = await db.getSaveAsDirectory();
+      final videoPrefs = await db.getVideoPlayerPreferences();
       if (!mounted) return;
       setState(() {
         _cacheLimitGb = (cacheBytes ~/ (1024 * 1024 * 1024)).clamp(1, 10);
         _saveAsDir = saveAs;
+        _videoPrefs = videoPrefs;
+        _videoBackgroundPlayback = videoPrefs.backgroundPlayback;
+        _videoLoop = videoPrefs.loopVideo;
       });
     } catch (_) {}
+  }
+
+  Future<void> _setVideoBackgroundPlayback(
+    SessionProvider session,
+    bool enabled,
+  ) async {
+    final next = _videoPrefs.copyWith(backgroundPlayback: enabled);
+    setState(() {
+      _videoPrefs = next;
+      _videoBackgroundPlayback = enabled;
+    });
+    if (session.hasBoot) {
+      await session.boot.db.setVideoPlayerPreferences(next);
+    }
+  }
+
+  Future<void> _setVideoLoop(
+    SessionProvider session,
+    bool enabled,
+  ) async {
+    final next = _videoPrefs.copyWith(loopVideo: enabled);
+    setState(() {
+      _videoPrefs = next;
+      _videoLoop = enabled;
+    });
+    if (session.hasBoot) {
+      await session.boot.db.setVideoPlayerPreferences(next);
+    }
   }
 
   Future<void> _pickSaveAsDir(
@@ -1246,6 +1282,83 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           Switch(
                             value: settings.autoResumeTransfers,
                             onChanged: settings.setAutoResumeTransfers,
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  s['video_pro_background_playback']!,
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  s['video_pro_background_playback_subtitle']!,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Switch(
+                            key: const ValueKey<String>(
+                              'settings_video_bg_playback_switch',
+                            ),
+                            value: _videoBackgroundPlayback,
+                            onChanged: (v) =>
+                                _setVideoBackgroundPlayback(session, v),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  s['video_pro_loop_video']!,
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  s['video_pro_loop_video_subtitle']!,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Switch(
+                            key: const ValueKey<String>(
+                              'settings_video_loop_switch',
+                            ),
+                            value: _videoLoop,
+                            onChanged: (v) => _setVideoLoop(session, v),
                           ),
                         ],
                       ),

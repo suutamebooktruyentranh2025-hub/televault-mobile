@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -17,6 +18,7 @@ import '../../models/video_player_preferences.dart';
 import '../../providers/app_settings_provider.dart';
 import '../../services/index_db.dart';
 import '../../services/offline_thumbnail_service.dart';
+import '../../services/readers/background_playback_platform.dart';
 import '../../utils/file_viewer_kind.dart';
 import '../../utils/video_playback_resume.dart';
 import '../../utils/video_subtitle_discovery.dart';
@@ -25,6 +27,45 @@ import '../../widgets/readers/pro_video_controls_overlay.dart';
 
 export '../../models/video_overlay_controller.dart'
     show StreamRecovery, VideoPresentationMode;
+
+/// Computes clamp-safe layout geometry for the morphing mini/expanded video sheet.
+/// Guarantees `lowerLimit <= upperLimit` for every `.clamp(...)` call even on
+/// `miniHeight = 64.0` or narrow split-screen bounds.
+({double videoW, double videoH, double videoTop, double detailsTop})
+    computeVideoSheetMetrics({
+  required double maxW,
+  required double maxH,
+  required double topPadding,
+  required double expandProgress,
+}) {
+  final safeW = math.max(0.0, maxW);
+  final safeH = math.max(0.0, maxH);
+  final t = expandProgress.clamp(0.0, 1.0);
+  final topSafe = math.max(0.0, topPadding) * t;
+
+  final miniMaxH = math.min(62.0, safeH);
+  final miniMinH = math.min(40.0, miniMaxH);
+  final miniVideoH = math.max(0.0, safeH - 2.0).clamp(miniMinH, miniMaxH);
+
+  final miniMaxW = math.max(0.0, safeW * 0.45);
+  final miniMinW = math.min(64.0, miniMaxW);
+  final miniVideoW = (miniVideoH * 16 / 9).clamp(miniMinW, miniMaxW);
+
+  final expandedMinH = math.min(120.0, safeH);
+  final expandedVideoH = (safeW * 9 / 16).clamp(expandedMinH, safeH);
+
+  final videoW = ui.lerpDouble(miniVideoW, safeW, t)!.clamp(0.0, safeW);
+  final videoH = ui.lerpDouble(miniVideoH, expandedVideoH, t)!.clamp(0.0, safeH);
+  final videoTop = topSafe;
+  final detailsTop = videoTop + videoH;
+
+  return (
+    videoW: videoW,
+    videoH: videoH,
+    videoTop: videoTop,
+    detailsTop: detailsTop,
+  );
+}
 
 /// Resumable in-app pro cinema video player wrapping `media_kit`.
 ///
@@ -52,6 +93,9 @@ class VideoPlayerScreen extends StatefulWidget {
   final List<VaultEntry> siblingVideos;
   final ValueChanged<VaultEntry>? onSelectSiblingVideo;
   final ValueChanged<StreamRecovery>? onStreamRecovery;
+  final double expandProgress;
+  final ValueChanged<double>? onPresentationDragUpdate;
+  final ValueChanged<double>? onPresentationDragEnd;
 
   const VideoPlayerScreen({
     super.key,
@@ -75,6 +119,9 @@ class VideoPlayerScreen extends StatefulWidget {
     this.siblingVideos = const <VaultEntry>[],
     this.onSelectSiblingVideo,
     this.onStreamRecovery,
+    this.expandProgress = 1.0,
+    this.onPresentationDragUpdate,
+    this.onPresentationDragEnd,
   });
 
   @override
@@ -84,6 +131,11 @@ class VideoPlayerScreen extends StatefulWidget {
 class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     with WidgetsBindingObserver {
   static const Duration _saveInterval = Duration(seconds: 3);
+  static const int _maxResumeSeekAttempts = 4;
+  static final Map<String, Future<void>> _pendingPersists =
+      <String, Future<void>>{};
+
+  String get _progressKey => '${widget.chatId}:${widget.entry.messageId}';
 
   Player? _player;
   VideoController? _controller;
@@ -92,9 +144,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   Timer? _saveTimer;
 
   int _targetResumeMs = 0;
+  bool _playerOpened = false;
+  bool _resumeSeekStarted = false;
+  bool _resumeStartupMuted = false;
   bool _resumeSettled = false;
-  bool _didFallbackSeek = false;
-  bool _didShowResumeNotice = false;
+  int _resumeSeekAttempts = 0;
+  int _snapBackRecoveries = 0;
+  static const int _maxSnapBackRecoveries = 3;
+  DateTime? _lastResumeSeekAt;
+  DateTime? _resumeGuardUntil;
+  Timer? _resumePlayFallbackTimer;
+  VoidCallback? _controllerIdListener;
   bool _userHasSeeked = false;
   bool _isCompleted = false;
   int _lastKnownPositionMs = 0;
@@ -102,6 +162,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   bool _wasPlaying = false;
   bool _isLandscapeLocked = false;
   String? _error;
+  int _streamOpenRetries = 0;
+  static const int _maxStreamOpenRetries = 2;
+  bool _bgServiceActive = false;
+  bool _bgLastPlaying = false;
+  int _bgLastDurationMs = 0;
+  DateTime? _bgLastUpdateAt;
 
   final Map<String, String> _externalMpvTrackIds = <String, String>{};
   String? _activeExternalSubtitleId;
@@ -126,12 +192,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   bool get _isMobilePlatform => Platform.isAndroid || Platform.isIOS;
 
   double _miniDragDy = 0.0;
+  bool _sheetDragActive = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _applySystemUiForMode(widget.presentationMode);
+    BackgroundPlaybackPlatform.setHandlers(
+      onOpenPlayer: () {
+        if (mounted && widget.presentationMode == VideoPresentationMode.mini) {
+          widget.onExpand?.call();
+        }
+      },
+      onMediaCommand: _handleBackgroundMediaCommand,
+    );
     _initPlayer();
   }
 
@@ -150,18 +225,20 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       unawaited(
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
       );
-      if (widget.onEnterFullscreen != null || widget.onExitFullscreen != null) {
-        unawaited(
-          SystemChrome.setPreferredOrientations(const [
-            DeviceOrientation.landscapeLeft,
-            DeviceOrientation.landscapeRight,
-          ]),
-        );
-      }
+      unawaited(
+        SystemChrome.setPreferredOrientations(const [
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]),
+      );
     } else {
       _isLandscapeLocked = false;
       unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
-      unawaited(SystemChrome.setPreferredOrientations(const []));
+      unawaited(
+        SystemChrome.setPreferredOrientations(const [
+          DeviceOrientation.portraitUp,
+        ]),
+      );
     }
   }
 
@@ -173,6 +250,100 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         state == AppLifecycleState.detached) {
       unawaited(_persistProgress());
     }
+  }
+
+  void _handleBackgroundMediaCommand(String command, {int? positionMs}) {
+    final player = _player;
+    if (!mounted) return;
+    switch (command) {
+      case 'play':
+        if (player != null) unawaited(player.play());
+      case 'pause':
+        if (player != null) unawaited(player.pause());
+      case 'toggle':
+        if (player != null) unawaited(player.playOrPause());
+      case 'seek':
+        if (player != null && positionMs != null) {
+          _userHasSeeked = true;
+          _resumeSettled = true;
+          _isCompleted = false;
+          _lastKnownPositionMs = positionMs;
+          unawaited(player.seek(Duration(milliseconds: positionMs)));
+          _syncBackgroundPlayback(force: true);
+        }
+      case 'stop':
+        if (widget.onClose != null) {
+          unawaited(_closeOverlay());
+        } else {
+          if (player != null) unawaited(player.pause());
+          _bgServiceActive = false;
+          unawaited(BackgroundPlaybackPlatform.stop());
+        }
+    }
+  }
+
+  void _syncBackgroundPlayback({bool force = false}) {
+    final player = _player;
+    final desired = _prefs.backgroundPlayback && player != null;
+    if (!desired) {
+      if (_bgServiceActive) {
+        _bgServiceActive = false;
+        _bgLastUpdateAt = null;
+        unawaited(BackgroundPlaybackPlatform.stop());
+      }
+      return;
+    }
+
+    final title = widget.displayTitle ?? widget.entry.displayName;
+    final playing = player.state.playing;
+    final positionMs = player.state.position.inMilliseconds > 0
+        ? player.state.position.inMilliseconds
+        : _lastKnownPositionMs;
+    final durationMs = player.state.duration.inMilliseconds > 0
+        ? player.state.duration.inMilliseconds
+        : _lastKnownDurationMs;
+
+    if (!_bgServiceActive) {
+      _bgServiceActive = true;
+      _bgLastPlaying = playing;
+      _bgLastDurationMs = durationMs;
+      _bgLastUpdateAt = DateTime.now();
+      final thumbService = widget.thumbnailService ?? _resolveThumbService();
+      final artwork = thumbService?.getCachedBytesForEntry(
+        chatId: widget.chatId,
+        messageId: widget.entry.messageId,
+        isEncrypted: widget.entry.isEncrypted,
+      );
+      unawaited(
+        BackgroundPlaybackPlatform.start(
+          title: title,
+          playing: playing,
+          positionMs: positionMs,
+          durationMs: durationMs,
+          artwork: artwork,
+        ),
+      );
+      return;
+    }
+
+    final now = DateTime.now();
+    final stateChanged =
+        playing != _bgLastPlaying || durationMs != _bgLastDurationMs;
+    final intervalElapsed = _bgLastUpdateAt == null ||
+        now.difference(_bgLastUpdateAt!) >= const Duration(seconds: 2);
+    if (!force && !stateChanged && !intervalElapsed) return;
+
+    _bgLastPlaying = playing;
+    _bgLastDurationMs = durationMs;
+    _bgLastUpdateAt = now;
+    unawaited(
+      BackgroundPlaybackPlatform.update(
+        title: title,
+        playing: playing,
+        positionMs: positionMs,
+        durationMs: durationMs,
+      ),
+    );
   }
 
   Future<void> _setWakelock(bool enable) async {
@@ -250,11 +421,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     setState(() {
       _playbackState = ProVideoPlaybackState(
         playing: player.state.playing,
-        buffering: player.state.buffering,
-        position: player.state.position,
+        buffering: player.state.buffering || _resumeStartupMuted,
+        position: (_resumeStartupMuted && !_userHasSeeked && _targetResumeMs > 0)
+            ? Duration(milliseconds: _targetResumeMs)
+            : player.state.position,
         duration: player.state.duration,
         buffered: player.state.buffer,
-        volume: player.state.volume,
+        volume: _resumeStartupMuted ? 100.0 : player.state.volume,
         speed: player.state.rate,
         audioTracks: audioTracks,
         activeAudioId: player.state.track.audio.id,
@@ -396,6 +569,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   Future<void> _initPlayer() async {
     Player? localPlayer;
     try {
+      final pending = _pendingPersists[_progressKey];
+      if (pending != null) {
+        await pending;
+      }
       final saved = await widget.progressDb.getReadingProgress(
         widget.chatId,
         widget.entry.messageId,
@@ -408,8 +585,19 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
               savedPositionMs: saved.positionInt,
               savedDurationMs: saved.totalInt,
             );
+      _playerOpened = false;
+      _resumeSeekStarted = false;
+      _resumeStartupMuted = _targetResumeMs > 0;
       _resumeSettled = _targetResumeMs == 0;
+      _resumeSeekAttempts = 0;
+      _snapBackRecoveries = 0;
+      _lastResumeSeekAt = null;
+      _resumeGuardUntil = null;
       _prefs = savedPrefs;
+      debugPrint(
+        '[VideoResume] loaded $_progressKey target=${_targetResumeMs}ms '
+        'raw=${saved?.positionInt ?? 0}/${saved?.totalInt ?? 0}',
+      );
 
       MediaKit.ensureInitialized();
       final player = widget.streaming
@@ -423,11 +611,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           player.stream.duration.listen((duration) {
             if (duration > Duration.zero) {
               _lastKnownDurationMs = duration.inMilliseconds;
-              if (_targetResumeMs > 0 &&
-                  !_resumeSettled &&
-                  _targetResumeMs >=
-                      duration.inMilliseconds - kVideoResumeEndMarginMs) {
-                _resumeSettled = true;
+              if (_targetResumeMs > 0 && !_resumeSettled) {
+                if (_playerOpened && !_resumeSeekStarted && !_userHasSeeked) {
+                  unawaited(_startInitialResume(player));
+                } else if (_playerOpened && _resumeSeekStarted) {
+                  _maybeApplyResumeSeek(player, posMs: _lastKnownPositionMs);
+                }
               }
               if (!_didAutoLoadSubtitle) {
                 _didAutoLoadSubtitle = true;
@@ -449,6 +638,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             }
             _wasPlaying = playing;
             unawaited(_setWakelock(playing));
+            _syncBackgroundPlayback();
             _syncPlaybackState(player);
           }),
         )
@@ -460,31 +650,45 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             }
           }),
         )
-        ..add(player.stream.buffering.listen((_) => _syncPlaybackState(player)))
+        ..add(
+          player.stream.buffering.listen((buffering) {
+            if (!buffering) {
+              _maybeApplyResumeSeek(player, posMs: _lastKnownPositionMs);
+            }
+            _syncPlaybackState(player);
+          }),
+        )
         ..add(
           player.stream.position.listen((position) {
             final posMs = position.inMilliseconds;
+            final prevPosMs = _lastKnownPositionMs;
             if (posMs > 0 || _userHasSeeked) {
               _lastKnownPositionMs = posMs;
             }
-            if (_targetResumeMs > 0 && !_resumeSettled) {
-              if ((posMs - _targetResumeMs).abs() <=
-                  kVideoResumeSeekToleranceMs) {
-                _resumeSettled = true;
-                _showResumeNoticeIfNeeded(player);
-              } else if (!_didFallbackSeek &&
-                  _lastKnownDurationMs > 0 &&
-                  posMs > 0 &&
-                  shouldApplyFallbackSeek(
-                    targetResumeMs: _targetResumeMs,
-                    currentPositionMs: posMs,
-                    durationMs: _lastKnownDurationMs,
-                    userHasSeeked: _userHasSeeked,
-                  )) {
-                _didFallbackSeek = true;
-                unawaited(player.seek(Duration(milliseconds: _targetResumeMs)));
-              }
+            final withinGuard = _resumeGuardUntil != null &&
+                DateTime.now().isBefore(_resumeGuardUntil!);
+            if (_resumeSeekStarted &&
+                !_userHasSeeked &&
+                _snapBackRecoveries < _maxSnapBackRecoveries &&
+                shouldRecoverFromUnexpectedReset(
+                  targetResumeMs: _targetResumeMs,
+                  currentPositionMs: posMs,
+                  lastPositionMs: prevPosMs,
+                  durationMs: _lastKnownDurationMs,
+                  userHasSeeked: _userHasSeeked,
+                  isCompleted: _isCompleted,
+                  withinStartupGuardWindow: withinGuard,
+                )) {
+              _snapBackRecoveries++;
+              _lastResumeSeekAt = DateTime.now();
+              debugPrint(
+                '[VideoResume] recovered surface reset $_progressKey '
+                '(#$_snapBackRecoveries) target=${_targetResumeMs}ms pos=${posMs}ms',
+              );
+              unawaited(player.seek(Duration(milliseconds: _targetResumeMs)));
+              return;
             }
+            _maybeApplyResumeSeek(player, posMs: posMs);
             _syncPlaybackState(player);
           }),
         )
@@ -498,27 +702,93 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             if (message.isEmpty) return;
             debugPrint('[VideoPlayer] $message');
             if (!mounted) return;
+            if (widget.streaming &&
+                _lastKnownDurationMs == 0 &&
+                _streamOpenRetries < _maxStreamOpenRetries &&
+                message.contains('Failed to open')) {
+              final attempt = ++_streamOpenRetries;
+              debugPrint(
+                '[VideoPlayer] Retrying stream open ($attempt/$_maxStreamOpenRetries): $message',
+              );
+              unawaited(
+                Future<void>.delayed(Duration(milliseconds: 600 * attempt))
+                    .then((_) {
+                  if (!mounted ||
+                      _player != player ||
+                      _lastKnownDurationMs > 0) {
+                    return;
+                  }
+                  unawaited(
+                    player.open(
+                      Media(widget.mediaUri),
+                      play: true,
+                    ),
+                  );
+                }),
+              );
+              return;
+            }
             setState(() {
               _error = message;
             });
           }),
         );
 
+      _controllerIdListener = () {
+        if (controller.id.value == null ||
+            _targetResumeMs <= 0 ||
+            _userHasSeeked ||
+            _resumeSettled) {
+          return;
+        }
+        // `media_kit_video` 1.3.x `AndroidVideoController.widListener` runs
+        // `await player.seek(Duration.zero)` right after `VideoOutput.Resize`
+        // updates `controller.id` and `wid`. Re-assert our resume target once
+        // `widListener` finishes.
+        Future<void>.delayed(const Duration(milliseconds: 100), () {
+          if (!mounted ||
+              _player != player ||
+              _userHasSeeked ||
+              !_resumeSeekStarted) {
+            return;
+          }
+          final curMs = player.state.position.inMilliseconds;
+          if ((curMs - _targetResumeMs).abs() > kVideoResumeSeekToleranceMs &&
+              _snapBackRecoveries < _maxSnapBackRecoveries) {
+            _snapBackRecoveries++;
+            _resumeGuardUntil = DateTime.now().add(const Duration(seconds: 3));
+            debugPrint(
+              '[VideoResume] re-seeking after Android surface resize '
+              '$_progressKey target=${_targetResumeMs}ms cur=${curMs}ms',
+            );
+            unawaited(player.seek(Duration(milliseconds: _targetResumeMs)));
+          }
+        });
+      };
+      controller.id.addListener(_controllerIdListener!);
+
+      if (_targetResumeMs > 0) {
+        await player.setVolume(0.0);
+      }
       await player.open(
-        Media(
-          widget.mediaUri,
-          start: _targetResumeMs > 0
-              ? Duration(milliseconds: _targetResumeMs)
-              : null,
-        ),
+        Media(widget.mediaUri),
+        play: true,
       );
       if (!mounted) {
         await player.dispose();
         return;
       }
       if ((_prefs.playbackSpeed - 1.0).abs() > 0.01) {
-        unawaited(player.setRate(_prefs.playbackSpeed));
+        await player.setRate(_prefs.playbackSpeed);
       }
+      if (_prefs.loopVideo) {
+        await player.setPlaylistMode(PlaylistMode.single);
+      }
+      if (!mounted) {
+        await player.dispose();
+        return;
+      }
+      _playerOpened = true;
 
       _saveTimer = Timer.periodic(_saveInterval, (_) {
         unawaited(_persistProgress());
@@ -528,6 +798,28 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _player = player;
         _controller = controller;
       });
+      _syncBackgroundPlayback(force: true);
+      if (_targetResumeMs > 0) {
+        final knownDuration = player.state.duration.inMilliseconds;
+        if (knownDuration > 0) {
+          _lastKnownDurationMs = knownDuration;
+        }
+        if (_lastKnownDurationMs > 0) {
+          unawaited(_startInitialResume(player));
+        } else {
+          _resumePlayFallbackTimer?.cancel();
+          _resumePlayFallbackTimer = Timer(const Duration(seconds: 6), () {
+            if (mounted && _player == player && !_resumeSeekStarted) {
+              _resumeStartupMuted = false;
+              unawaited(player.setVolume(100.0));
+              if (!player.state.playing && !_userHasSeeked) {
+                unawaited(player.play());
+              }
+              _syncPlaybackState(player);
+            }
+          });
+        }
+      }
       _syncPlaybackState(player);
       _ensurePlaybackThumbnail(player, controller);
     } catch (e) {
@@ -595,9 +887,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         shot = await player.screenshot().timeout(const Duration(seconds: 4));
       }
     }
-    if ((shot == null || shot.isEmpty) && Platform.isAndroid && mounted) {
+    if ((shot == null || shot.isEmpty) &&
+        Platform.isAndroid &&
+        !widget.streaming &&
+        widget.localSourcePath != null &&
+        mounted) {
       shot = await OfflineThumbnailService.tryExtractNativeVideoThumbnail(
-        widget.mediaUri,
+        widget.localSourcePath!,
       );
     }
     if ((shot == null || shot.isEmpty) && mounted) {
@@ -649,42 +945,118 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     return uri;
   }
 
-  void _showResumeNoticeIfNeeded(Player player) {
-    if (_targetResumeMs < kVideoResumeMinToastMs ||
-        _didShowResumeNotice ||
-        !mounted) {
-      return;
-    }
-    _didShowResumeNotice = true;
-    final settings = context.read<AppSettingsProvider>();
-    final formatted =
-        formatVideoDuration(Duration(milliseconds: _targetResumeMs));
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        behavior: SnackBarBehavior.floating,
-        duration: const Duration(seconds: 3),
-        content: Text(
-          settings.t('video_pro_resumed_from', {'position': formatted}),
-        ),
-        action: SnackBarAction(
-          label: settings.t('video_pro_start_over'),
-          onPressed: () {
-            _userHasSeeked = true;
-            _resumeSettled = true;
-            _isCompleted = false;
-            _lastKnownPositionMs = 0;
-            unawaited(player.seek(Duration.zero));
-            unawaited(_persistProgress(positionOverrideMs: 0));
-          },
-        ),
-      ),
-    );
-  }
-
   Future<void> _handleBack() async {
     await _persistProgress();
     if (!mounted) return;
     await Navigator.of(context).maybePop();
+  }
+
+  Future<void> _waitForAndroidSurfaceReady(VideoController? controller) async {
+    if (!Platform.isAndroid || controller == null) return;
+    try {
+      await controller.waitUntilFirstFrameRendered.timeout(
+        const Duration(milliseconds: 2500),
+      );
+    } catch (_) {}
+    if (!mounted) return;
+    if (controller.id.value == null) {
+      final completer = Completer<void>();
+      void listener() {
+        if (controller.id.value != null && !completer.isCompleted) {
+          completer.complete();
+        }
+      }
+
+      controller.id.addListener(listener);
+      try {
+        await completer.future.timeout(const Duration(milliseconds: 800));
+      } catch (_) {
+      } finally {
+        controller.id.removeListener(listener);
+      }
+    }
+    // Let `AndroidVideoController.widListener` finish its internal
+    // `await player.seek(Duration.zero)` before we issue our resume seek.
+    await Future<void>.delayed(const Duration(milliseconds: 90));
+  }
+
+  Future<void> _startInitialResume(Player player) async {
+    if (!_playerOpened ||
+        _resumeSeekStarted ||
+        _targetResumeMs <= 0 ||
+        _userHasSeeked) {
+      return;
+    }
+    _resumeSeekStarted = true;
+    _resumePlayFallbackTimer?.cancel();
+    try {
+      if (_lastKnownDurationMs > 0 &&
+          _targetResumeMs >= _lastKnownDurationMs - kVideoResumeEndMarginMs) {
+        _resumeSettled = true;
+        return;
+      }
+      await _waitForAndroidSurfaceReady(_controller);
+      if (!mounted || _player != player || _userHasSeeked) return;
+      _resumeSeekAttempts = 1;
+      _lastResumeSeekAt = DateTime.now();
+      _resumeGuardUntil = DateTime.now().add(const Duration(seconds: 4));
+      debugPrint(
+        '[VideoResume] initial seek $_progressKey target=${_targetResumeMs}ms',
+      );
+      await player.seek(Duration(milliseconds: _targetResumeMs));
+      if (!mounted || _player != player) return;
+      if (!player.state.playing) {
+        await player.play();
+      }
+    } finally {
+      _resumeStartupMuted = false;
+      if (mounted && _player == player) {
+        unawaited(player.setVolume(100.0));
+        _syncPlaybackState(player);
+      }
+    }
+  }
+
+  void _maybeApplyResumeSeek(Player player, {required int posMs}) {
+    if (!_playerOpened ||
+        !_resumeSeekStarted ||
+        _targetResumeMs <= 0 ||
+        _resumeSettled ||
+        _userHasSeeked ||
+        _lastKnownDurationMs <= 0) {
+      return;
+    }
+    if (_targetResumeMs >= _lastKnownDurationMs - kVideoResumeEndMarginMs) {
+      _resumeSettled = true;
+      return;
+    }
+    if ((posMs - _targetResumeMs).abs() <= kVideoResumeSeekToleranceMs) {
+      final guardExpired = _resumeGuardUntil == null ||
+          !DateTime.now().isBefore(_resumeGuardUntil!);
+      if (guardExpired) {
+        _resumeSettled = true;
+      }
+      return;
+    }
+    if (_resumeSeekAttempts >= _maxResumeSeekAttempts) {
+      _resumeSettled = true;
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastResumeSeekAt != null &&
+        now.difference(_lastResumeSeekAt!) < const Duration(milliseconds: 700)) {
+      return;
+    }
+    if (_resumeSeekAttempts > 0 && player.state.buffering) {
+      return;
+    }
+    _resumeSeekAttempts++;
+    _lastResumeSeekAt = now;
+    debugPrint(
+      '[VideoResume] seek $_progressKey attempt=$_resumeSeekAttempts '
+      'target=${_targetResumeMs}ms current=${posMs}ms',
+    );
+    unawaited(player.seek(Duration(milliseconds: _targetResumeMs)));
   }
 
   Future<void> _persistProgress({
@@ -719,6 +1091,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       durationMs: durationMs,
       completed: completed,
     );
+    final key = _progressKey;
     final progress = ReadingProgress.compute(
       chatId: widget.chatId,
       messageId: widget.entry.messageId,
@@ -726,11 +1099,37 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       positionInt: persistedMs,
       totalInt: durationMs,
     );
-    await widget.progressDb.upsertReadingProgress(progress);
+    final previous = _pendingPersists[key];
+    late final Future<void> writeFuture;
+    writeFuture = (previous ?? Future<void>.value()).then((_) async {
+      try {
+        await widget.progressDb.upsertReadingProgress(progress);
+        debugPrint(
+          '[VideoResume] saved $key pos=${persistedMs}ms/${durationMs}ms',
+        );
+      } catch (e) {
+        debugPrint('[VideoResume] save failed $key: $e');
+      }
+    }).whenComplete(() {
+      if (identical(_pendingPersists[key], writeFuture)) {
+        _pendingPersists.remove(key);
+      }
+    });
+    _pendingPersists[key] = writeFuture;
+    await writeFuture;
   }
 
   void _updatePreferences(VideoPlayerPreferences next) {
+    final loopChanged = next.loopVideo != _prefs.loopVideo;
     setState(() => _prefs = next);
+    _syncBackgroundPlayback(force: true);
+    if (loopChanged) {
+      unawaited(
+        _player?.setPlaylistMode(
+          next.loopVideo ? PlaylistMode.single : PlaylistMode.none,
+        ),
+      );
+    }
     unawaited(widget.progressDb.setVideoPlayerPreferences(next));
   }
 
@@ -757,10 +1156,20 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _saveTimer?.cancel();
+    _resumePlayFallbackTimer?.cancel();
+    if (_controllerIdListener != null) {
+      _controller?.id.removeListener(_controllerIdListener!);
+      _controllerIdListener = null;
+    }
     for (final sub in _subs) {
       unawaited(sub.cancel());
     }
     unawaited(_setWakelock(false));
+    BackgroundPlaybackPlatform.clearHandlers();
+    if (_bgServiceActive) {
+      _bgServiceActive = false;
+      unawaited(BackgroundPlaybackPlatform.stop());
+    }
     if (_isMobilePlatform) {
       unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
       unawaited(SystemChrome.setPreferredOrientations(const []));
@@ -782,13 +1191,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   Widget _buildVideoSurface(VideoController controller) {
-    return RepaintBoundary(
-      key: _videoRepaintKey,
-      child: Video(
-        controller: controller,
-        controls: NoVideoControls,
-        fit: _prefs.fitMode.boxFit,
-        subtitleViewConfiguration: buildVideoSubtitleViewConfiguration(_prefs),
+    return Opacity(
+      opacity: _resumeStartupMuted ? 0.0 : 1.0,
+      child: RepaintBoundary(
+        key: _videoRepaintKey,
+        child: Video(
+          controller: controller,
+          controls: NoVideoControls,
+          fit: _prefs.fitMode.boxFit,
+          pauseUponEnteringBackgroundMode: !_prefs.backgroundPlayback,
+          subtitleViewConfiguration: buildVideoSubtitleViewConfiguration(_prefs),
+        ),
       ),
     );
   }
@@ -877,6 +1290,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       onToggleOrientation: onToggleOrientation,
       onSwipeUpFullscreen: onSwipeUpFullscreen,
       onSwipeDownExit: onSwipeDownExit,
+      onPresentationDragUpdate: widget.onPresentationDragUpdate,
+      onPresentationDragEnd: widget.onPresentationDragEnd,
     );
   }
 
@@ -998,271 +1413,373 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       );
     }
 
-    if (widget.presentationMode == VideoPresentationMode.mini) {
+    if (widget.presentationMode != VideoPresentationMode.fullscreen) {
+      final t = widget.presentationMode == VideoPresentationMode.mini &&
+              widget.expandProgress >= 0.999
+          ? 0.0
+          : widget.expandProgress.clamp(0.0, 1.0);
       final durationMs = _playbackState.duration.inMilliseconds;
       final progress = durationMs > 0
           ? (_playbackState.position.inMilliseconds / durationMs).clamp(0.0, 1.0)
           : 0.0;
-      return GestureDetector(
-        onVerticalDragStart: (_) => _miniDragDy = 0.0,
-        onVerticalDragUpdate: (d) => _miniDragDy += d.delta.dy,
-        onVerticalDragEnd: (_) {
-          if (_miniDragDy < -28) {
-            widget.onExpand?.call();
-          }
-          _miniDragDy = 0.0;
-        },
-        child: Material(
-          key: const ValueKey('video-mini-player'),
-          elevation: 8,
-          shadowColor: Colors.black.withValues(alpha: 0.35),
-          color: cs.surfaceContainerHigh,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-            side: BorderSide(
-              color: cs.outlineVariant.withValues(alpha: 0.4),
-            ),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: SizedBox(
-            height: 64,
-            child: Column(
-              children: [
-                Expanded(
-                  child: Row(
-                    children: [
-                      GestureDetector(
-                        onTap: widget.onExpand,
-                        child: AspectRatio(
-                          aspectRatio: 16 / 9,
-                          child: ColoredBox(
-                            color: Colors.black,
-                            child: controller == null
-                                ? const Center(
-                                    child: SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: Colors.white,
-                                      ),
+      final miniOpacity = (1.0 - (t / 0.35)).clamp(0.0, 1.0);
+      final controlsOpacity = ((t - 0.65) / 0.35).clamp(0.0, 1.0);
+      final detailsOpacity = ((t - 0.35) / 0.45).clamp(0.0, 1.0);
+
+      final bgColor = Color.lerp(cs.surfaceContainerHigh, cs.surface, t)!;
+
+      return Material(
+        key: const ValueKey('video-sheet-player'),
+        color: bgColor,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final maxW = constraints.maxWidth;
+            final maxH = constraints.maxHeight;
+            final metrics = computeVideoSheetMetrics(
+              maxW: maxW,
+              maxH: maxH,
+              topPadding: MediaQuery.paddingOf(context).top,
+              expandProgress: t,
+            );
+            final videoW = metrics.videoW;
+            final videoH = metrics.videoH;
+            final videoTop = metrics.videoTop;
+            final detailsTop = metrics.detailsTop;
+
+            return GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onVerticalDragStart: (d) {
+                if (widget.presentationMode == VideoPresentationMode.expanded &&
+                    maxH > 160 &&
+                    (d.localPosition.dy < 24 ||
+                        d.localPosition.dy > maxH - 36)) {
+                  _sheetDragActive = false;
+                  return;
+                }
+                _sheetDragActive = true;
+                _miniDragDy = 0.0;
+              },
+              onVerticalDragUpdate: (d) {
+                if (!_sheetDragActive) return;
+                _miniDragDy += d.delta.dy;
+                widget.onPresentationDragUpdate?.call(d.delta.dy);
+              },
+              onVerticalDragEnd: (d) {
+                if (!_sheetDragActive) return;
+                _sheetDragActive = false;
+                if (widget.onPresentationDragEnd != null) {
+                  widget.onPresentationDragEnd!(d.velocity.pixelsPerSecond.dy);
+                } else if (widget.presentationMode ==
+                        VideoPresentationMode.mini &&
+                    _miniDragDy < -28) {
+                  widget.onExpand?.call();
+                } else if (widget.presentationMode ==
+                        VideoPresentationMode.expanded &&
+                    _miniDragDy > 48) {
+                  widget.onMinimize?.call();
+                }
+                _miniDragDy = 0.0;
+              },
+              onVerticalDragCancel: () {
+                if (!_sheetDragActive) return;
+                _sheetDragActive = false;
+                widget.onPresentationDragEnd?.call(0.0);
+                _miniDragDy = 0.0;
+              },
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                // Top safe-area black backdrop when expanded
+                if (t > 0.01)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    height: videoTop + videoH,
+                    child: Opacity(
+                      opacity: t,
+                      child: const ColoredBox(color: Colors.black),
+                    ),
+                  ),
+
+                // Single live video surface morphing smoothly from mini -> expanded
+                Positioned(
+                  top: videoTop,
+                  left: 0,
+                  width: videoW,
+                  height: videoH,
+                  child: ColoredBox(
+                    color: Colors.black,
+                    child: controller == null || player == null
+                        ? const Center(
+                            child: SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.2,
+                                color: Colors.white,
+                              ),
+                            ),
+                          )
+                        : Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              _buildVideoSurface(controller),
+                              if (controlsOpacity > 0.01)
+                                IgnorePointer(
+                                  ignoring: t < 0.85,
+                                  child: Opacity(
+                                    opacity: controlsOpacity,
+                                    child: _buildControlsOverlay(
+                                      player,
+                                      title,
+                                      isFullscreen: false,
+                                      onBack: () => widget.onMinimize?.call(),
+                                      onToggleOrientation: () =>
+                                          widget.onEnterFullscreen?.call(),
+                                      onSwipeUpFullscreen:
+                                          widget.onEnterFullscreen,
+                                      onSwipeDownExit: widget.onMinimize,
                                     ),
-                                  )
-                                : _buildVideoSurface(controller),
-                          ),
-                        ),
-                      ),
-                      Expanded(
-                        child: InkWell(
-                          onTap: widget.onExpand,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.bodyMedium?.copyWith(
-                                    fontWeight: FontWeight.w600,
                                   ),
                                 ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  durationMs > 0
-                                      ? '${formatVideoDuration(_playbackState.position)} / ${formatVideoDuration(_playbackState.duration)}'
-                                      : formatVideoDuration(
-                                          _playbackState.position,
+                            ],
+                          ),
+                  ),
+                ),
+
+                // Mini-player metadata & controls (fades out as sheet expands)
+                if (miniOpacity > 0.01)
+                  Positioned(
+                    key: const ValueKey('video-mini-player'),
+                    top: 0,
+                    left: videoW,
+                    right: 0,
+                    bottom: 2,
+                    child: IgnorePointer(
+                      ignoring: t > 0.2,
+                      child: Opacity(
+                        opacity: miniOpacity,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: widget.onExpand,
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                  ),
+                                  child: Column(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.bodyMedium
+                                            ?.copyWith(
+                                          fontWeight: FontWeight.w600,
                                         ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: cs.onSurfaceVariant,
-                                    fontFeatures: const [
-                                      FontFeature.tabularFigures(),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        durationMs > 0
+                                            ? '${formatVideoDuration(_playbackState.position)} / ${formatVideoDuration(_playbackState.duration)}'
+                                            : formatVideoDuration(
+                                                _playbackState.position,
+                                              ),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.labelSmall
+                                            ?.copyWith(
+                                          color: cs.onSurfaceVariant,
+                                          fontFeatures: const [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                        ),
+                                      ),
                                     ],
                                   ),
                                 ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        icon: Icon(
-                          _playbackState.playing
-                              ? Icons.pause_rounded
-                              : Icons.play_arrow_rounded,
-                        ),
-                        onPressed: player == null
-                            ? null
-                            : () => unawaited(player.playOrPause()),
-                      ),
-                      IconButton(
-                        key: const ValueKey('video-mini-close-btn'),
-                        tooltip: s['video_pro_close_tooltip'],
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(Icons.close_rounded, size: 20),
-                        onPressed: () => unawaited(_closeOverlay()),
-                      ),
-                    ],
-                  ),
-                ),
-                LinearProgressIndicator(
-                  value: durationMs > 0 ? progress : null,
-                  minHeight: 2,
-                  backgroundColor: Colors.transparent,
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
-    if (widget.presentationMode == VideoPresentationMode.expanded) {
-      return Material(
-        key: const ValueKey('video-expanded-player'),
-        color: cs.surface,
-        child: Column(
-          children: [
-            ColoredBox(
-              color: Colors.black,
-              child: SafeArea(
-                bottom: false,
-                child: AspectRatio(
-                  aspectRatio: 16 / 9,
-                  child: controller == null || player == null
-                      ? const Center(
-                          child: CircularProgressIndicator(color: Colors.white),
-                        )
-                      : Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            _buildVideoSurface(controller),
-                            _buildControlsOverlay(
-                              player,
-                              title,
-                              isFullscreen: false,
-                              onBack: () => widget.onMinimize?.call(),
-                              onToggleOrientation: () =>
-                                  widget.onEnterFullscreen?.call(),
-                              onSwipeUpFullscreen: widget.onEnterFullscreen,
-                              onSwipeDownExit: widget.onMinimize,
-                            ),
-                          ],
-                        ),
-                ),
-              ),
-            ),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                title,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.titleMedium?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                ),
                               ),
-                              const SizedBox(height: 2),
-                              Text(
-                                s['video_pro_swipe_hint']!,
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: cs.onSurfaceVariant,
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                icon: Icon(
+                                  _playbackState.playing
+                                      ? Icons.pause_rounded
+                                      : Icons.play_arrow_rounded,
                                 ),
+                                onPressed: player == null
+                                    ? null
+                                    : () => unawaited(player.playOrPause()),
+                              ),
+                              IconButton(
+                                key: const ValueKey('video-mini-close-btn'),
+                                tooltip: s['video_pro_close_tooltip'],
+                                visualDensity: VisualDensity.compact,
+                                icon: const Icon(Icons.close_rounded, size: 20),
+                                onPressed: () => unawaited(_closeOverlay()),
                               ),
                             ],
                           ),
                         ),
-                        IconButton(
-                          tooltip: s['video_pro_fullscreen_tooltip'],
-                          icon: const Icon(Icons.fullscreen_rounded),
-                          onPressed: widget.onEnterFullscreen,
-                        ),
-                        IconButton(
-                          tooltip: s['video_pro_minimize_tooltip'],
-                          icon: const Icon(Icons.keyboard_arrow_down_rounded),
-                          onPressed: widget.onMinimize,
-                        ),
-                        IconButton(
-                          tooltip: s['video_pro_close_tooltip'],
-                          icon: const Icon(Icons.close_rounded),
-                          onPressed: () => unawaited(_closeOverlay()),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
-                  Divider(height: 1, color: cs.outlineVariant.withValues(alpha: 0.4)),
-                  if (widget.siblingVideos.isNotEmpty) ...[
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
-                      child: Text(
-                        s['video_pro_up_next']!,
-                        style: theme.textTheme.labelLarge?.copyWith(
-                          color: cs.onSurfaceVariant,
-                          fontWeight: FontWeight.w700,
+
+                // Mini-player bottom hairline progress bar
+                if (miniOpacity > 0.01)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: 2,
+                    child: Opacity(
+                      opacity: miniOpacity,
+                      child: LinearProgressIndicator(
+                        value: durationMs > 0 ? progress : null,
+                        minHeight: 2,
+                        backgroundColor: Colors.transparent,
+                      ),
+                    ),
+                  ),
+
+                // Expanded details & sibling playlist below the video
+                if (detailsOpacity > 0.01 && maxH - detailsTop > 80)
+                  Positioned(
+                    key: const ValueKey('video-expanded-player'),
+                    top: detailsTop,
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    child: IgnorePointer(
+                      ignoring: t < 0.75,
+                      child: Opacity(
+                        opacity: detailsOpacity,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          title,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.titleMedium
+                                              ?.copyWith(
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          s['video_pro_swipe_hint']!,
+                                          style: theme.textTheme.labelSmall
+                                              ?.copyWith(
+                                            color: cs.onSurfaceVariant,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: s['video_pro_fullscreen_tooltip'],
+                                    icon: const Icon(Icons.fullscreen_rounded),
+                                    onPressed: widget.onEnterFullscreen,
+                                  ),
+                                  IconButton(
+                                    tooltip: s['video_pro_minimize_tooltip'],
+                                    icon: const Icon(
+                                      Icons.keyboard_arrow_down_rounded,
+                                    ),
+                                    onPressed: widget.onMinimize,
+                                  ),
+                                  IconButton(
+                                    tooltip: s['video_pro_close_tooltip'],
+                                    icon: const Icon(Icons.close_rounded),
+                                    onPressed: () => unawaited(_closeOverlay()),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Divider(
+                              height: 1,
+                              color: cs.outlineVariant.withValues(alpha: 0.4),
+                            ),
+                            if (widget.siblingVideos.isNotEmpty) ...[
+                              Padding(
+                                padding:
+                                    const EdgeInsets.fromLTRB(16, 12, 16, 6),
+                                child: Text(
+                                  s['video_pro_up_next']!,
+                                  style: theme.textTheme.labelLarge?.copyWith(
+                                    color: cs.onSurfaceVariant,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              Expanded(
+                                child: ListView.separated(
+                                  padding:
+                                      const EdgeInsets.fromLTRB(12, 0, 12, 24),
+                                  itemCount: widget.siblingVideos.length,
+                                  separatorBuilder: (_, __) =>
+                                      const SizedBox(height: 4),
+                                  itemBuilder: (context, index) {
+                                    final item = widget.siblingVideos[index];
+                                    final isCurrent =
+                                        item.messageId == widget.entry.messageId;
+                                    return ListTile(
+                                      dense: true,
+                                      selected: isCurrent,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      leading: Icon(
+                                        isCurrent
+                                            ? Icons.play_circle_filled_rounded
+                                            : Icons.movie_outlined,
+                                        color: isCurrent
+                                            ? cs.primary
+                                            : cs.onSurfaceVariant,
+                                      ),
+                                      title: Text(
+                                        item.displayName,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontWeight: isCurrent
+                                              ? FontWeight.w700
+                                              : FontWeight.w500,
+                                        ),
+                                      ),
+                                      onTap: isCurrent
+                                          ? null
+                                          : () => widget.onSelectSiblingVideo
+                                              ?.call(item),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                       ),
                     ),
-                    Expanded(
-                      child: ListView.separated(
-                        padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
-                        itemCount: widget.siblingVideos.length,
-                        separatorBuilder: (_, __) => const SizedBox(height: 4),
-                        itemBuilder: (context, index) {
-                          final item = widget.siblingVideos[index];
-                          final isCurrent =
-                              item.messageId == widget.entry.messageId;
-                          return ListTile(
-                            dense: true,
-                            selected: isCurrent,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            leading: Icon(
-                              isCurrent
-                                  ? Icons.play_circle_filled_rounded
-                                  : Icons.movie_outlined,
-                              color: isCurrent
-                                  ? cs.primary
-                                  : cs.onSurfaceVariant,
-                            ),
-                            title: Text(
-                              item.displayName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontWeight: isCurrent
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                              ),
-                            ),
-                            onTap: isCurrent
-                                ? null
-                                : () => widget.onSelectSiblingVideo?.call(item),
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ],
+                  ),
+              ],
               ),
-            ),
-          ],
+            );
+          },
         ),
       );
     }

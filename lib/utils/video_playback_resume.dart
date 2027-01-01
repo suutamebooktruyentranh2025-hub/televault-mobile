@@ -33,8 +33,8 @@ bool shouldApplyFallbackSeek({
   return (currentPositionMs - targetResumeMs).abs() > toleranceMs;
 }
 
-/// Guards against clobbering a valid saved resume position with an early
-/// `0..clobberThresholdMs` reading while buffering or seeking is still pending.
+/// Guards against clobbering a valid saved resume position while buffering or
+/// resume seeking is still pending.
 bool shouldPersistPlaybackPosition({
   required int positionMs,
   required int durationMs,
@@ -44,11 +44,8 @@ bool shouldPersistPlaybackPosition({
   int clobberThresholdMs = kVideoResumeSeekToleranceMs,
 }) {
   if (durationMs <= 0) return false;
-  if (pendingResumeMs > 0 &&
-      !resumeSettled &&
-      !userHasSeeked &&
-      positionMs < clobberThresholdMs) {
-    return false;
+  if (pendingResumeMs > 0 && !resumeSettled && !userHasSeeked) {
+    return (positionMs - pendingResumeMs).abs() <= clobberThresholdMs;
   }
   return true;
 }
@@ -66,4 +63,25 @@ int computePersistedPositionMs({
   final clamped = positionMs.clamp(0, durationMs);
   if (clamped >= durationMs - endMarginMs) return durationMs;
   return clamped;
+}
+
+/// Returns true when playback unexpectedly snapped back near `00:00` right
+/// after starting a resume seek (e.g. `media_kit_video` 1.3.x
+/// `AndroidVideoController.widListener` issuing `player.seek(Duration.zero)`
+/// upon `SurfaceTexture` resize).
+bool shouldRecoverFromUnexpectedReset({
+  required int targetResumeMs,
+  required int currentPositionMs,
+  required int lastPositionMs,
+  required int durationMs,
+  required bool userHasSeeked,
+  required bool isCompleted,
+  required bool withinStartupGuardWindow,
+  int resetThresholdMs = kVideoResumeSeekToleranceMs,
+}) {
+  if (targetResumeMs < kVideoResumeEndMarginMs) return false;
+  if (!withinStartupGuardWindow || userHasSeeked || isCompleted) return false;
+  if (durationMs <= 0) return false;
+  if (lastPositionMs >= durationMs - kVideoResumeEndMarginMs) return false;
+  return currentPositionMs < resetThresholdMs;
 }

@@ -1425,6 +1425,32 @@ class IndexDb {
     );
   }
 
+  /// Returns the last active owned vault chat ID stored in `kv`, or `null`.
+  Future<int?> getLastActiveVaultChatId() async {
+    final rows = await _db.query(
+      'kv',
+      where: 'key = ?',
+      whereArgs: ['last_active_vault_chat_id'],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final raw = rows.first['value'];
+    if (raw is! String) return null;
+    return int.tryParse(raw.trim());
+  }
+
+  /// Persists the last active owned vault chat ID into `kv`.
+  Future<void> setLastActiveVaultChatId(int chatId) async {
+    await _db.insert(
+      'kv',
+      {
+        'key': 'last_active_vault_chat_id',
+        'value': '$chatId',
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
   Future<void> upsertYoutubePlaylist(YoutubePlaylistRecord record) async {
     await _db.insert(
       'youtube_playlists',

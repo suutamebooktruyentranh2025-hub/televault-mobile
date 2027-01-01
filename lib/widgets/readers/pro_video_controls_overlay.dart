@@ -112,6 +112,8 @@ class ProVideoControlsOverlay extends StatefulWidget {
     this.isFullscreen = true,
     this.onSwipeUpFullscreen,
     this.onSwipeDownExit,
+    this.onPresentationDragUpdate,
+    this.onPresentationDragEnd,
   });
 
   final String title;
@@ -130,6 +132,8 @@ class ProVideoControlsOverlay extends StatefulWidget {
   final VoidCallback onToggleOrientation;
   final VoidCallback? onSwipeUpFullscreen;
   final VoidCallback? onSwipeDownExit;
+  final ValueChanged<double>? onPresentationDragUpdate;
+  final ValueChanged<double>? onPresentationDragEnd;
 
   @override
   State<ProVideoControlsOverlay> createState() =>
@@ -153,7 +157,6 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   double _dragStartValue = 0.0;
   Duration _dragStartPosition = Duration.zero;
   Duration? _scrubPreviewPosition;
-  int _scrubDeltaSeconds = 0;
   bool _scrubActivated = false;
   double _dragAccumulatedDx = 0.0;
   double _dragAccumulatedDy = 0.0;
@@ -206,6 +209,9 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     _hideSideMeterTimer?.cancel();
     _hideDoubleTapTimer?.cancel();
     _hideHoldPillTimer?.cancel();
+    if (_dragMode == _DragMode.presentationSwipe) {
+      widget.onPresentationDragEnd?.call(0.0);
+    }
     super.dispose();
   }
 
@@ -294,6 +300,7 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   }
 
   bool _isInSystemEdgeZone(Offset localPosition) {
+    if (!widget.isFullscreen) return false;
     return isInVideoSystemEdgeZone(
       localPosition: localPosition,
       overlaySize: _overlaySize(),
@@ -447,7 +454,9 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
         _dragAccumulatedDy = 0.0;
       case VideoVerticalSwipeAction.off:
         if (widget.onSwipeUpFullscreen != null ||
-            widget.onSwipeDownExit != null) {
+            widget.onSwipeDownExit != null ||
+            widget.onPresentationDragUpdate != null ||
+            widget.onPresentationDragEnd != null) {
           _dragMode = _DragMode.presentationSwipe;
           _dragAccumulatedDy = 0.0;
         } else {
@@ -460,6 +469,7 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     if (_locked || _dragMode == _DragMode.none) return;
     if (_dragMode == _DragMode.presentationSwipe) {
       _dragAccumulatedDy += details.delta.dy;
+      widget.onPresentationDragUpdate?.call(details.delta.dy);
       return;
     }
     final height = _overlaySize().height.clamp(180.0, 1000.0);
@@ -502,7 +512,6 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     _dragStartPosition = widget.state.position;
     _dragAccumulatedDx = 0.0;
     _scrubActivated = false;
-    _scrubDeltaSeconds = 0;
     _hideControlsTimer?.cancel();
   }
 
@@ -521,11 +530,8 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     final targetMs =
         (_dragStartPosition.inMilliseconds + deltaMs).clamp(0, durationMs);
     final preview = Duration(milliseconds: targetMs);
-    final actualDeltaSec =
-        ((targetMs - _dragStartPosition.inMilliseconds) / 1000).round();
     setState(() {
       _scrubPreviewPosition = preview;
-      _scrubDeltaSeconds = actualDeltaSec;
     });
   }
 
@@ -535,7 +541,10 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
         _scrubPreviewPosition != null) {
       widget.onSeek(_scrubPreviewPosition!);
     } else if (_dragMode == _DragMode.presentationSwipe) {
-      if (_dragAccumulatedDy <= -_presentationSwipeThresholdPx &&
+      final dragEnd = widget.onPresentationDragEnd;
+      if (dragEnd != null) {
+        dragEnd(details.velocity.pixelsPerSecond.dy);
+      } else if (_dragAccumulatedDy <= -_presentationSwipeThresholdPx &&
           widget.onSwipeUpFullscreen != null) {
         widget.onSwipeUpFullscreen!();
       } else if (_dragAccumulatedDy >= _presentationSwipeThresholdPx &&
@@ -547,19 +556,20 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
       _dragMode = _DragMode.none;
       _scrubPreviewPosition = null;
       _scrubActivated = false;
-      _scrubDeltaSeconds = 0;
       _dragAccumulatedDy = 0.0;
     });
     _scheduleAutoHide();
   }
 
   void _handleDragCancel() {
+    if (_dragMode == _DragMode.presentationSwipe) {
+      widget.onPresentationDragEnd?.call(0.0);
+    }
     if (_dragMode == _DragMode.none && _scrubPreviewPosition == null) return;
     setState(() {
       _dragMode = _DragMode.none;
       _scrubPreviewPosition = null;
       _scrubActivated = false;
-      _scrubDeltaSeconds = 0;
     });
     _scheduleAutoHide();
   }
@@ -608,6 +618,9 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
         .clamp(0, durationMs > 0 ? durationMs : 1)
         .toDouble();
 
+    final handleVerticalHere =
+        widget.isFullscreen || widget.onPresentationDragUpdate == null;
+
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -621,10 +634,12 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
           onLongPressStart: _handleLongPressStart,
           onLongPressEnd: (_) => _finishHoldIfActive(),
           onLongPressCancel: _finishHoldIfActive,
-          onVerticalDragStart: _handleVerticalDragStart,
-          onVerticalDragUpdate: _handleVerticalDragUpdate,
-          onVerticalDragEnd: _handleDragEnd,
-          onVerticalDragCancel: _handleDragCancel,
+          onVerticalDragStart:
+              handleVerticalHere ? _handleVerticalDragStart : null,
+          onVerticalDragUpdate:
+              handleVerticalHere ? _handleVerticalDragUpdate : null,
+          onVerticalDragEnd: handleVerticalHere ? _handleDragEnd : null,
+          onVerticalDragCancel: handleVerticalHere ? _handleDragCancel : null,
           onHorizontalDragStart: _handleHorizontalDragStart,
           onHorizontalDragUpdate: _handleHorizontalDragUpdate,
           onHorizontalDragEnd: _handleDragEnd,
@@ -690,9 +705,12 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
                 ),
               ),
               child: SafeArea(
+                top: widget.isFullscreen,
                 bottom: false,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(4, 4, 8, 16),
+                  padding: widget.isFullscreen
+                      ? const EdgeInsets.fromLTRB(4, 4, 8, 16)
+                      : const EdgeInsets.fromLTRB(4, 2, 4, 8),
                   child: Row(
                     children: [
                       IconButton(
@@ -807,82 +825,8 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
             ),
           ),
 
-          // Center playback buttons
-          Center(
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  iconSize: 30,
-                  color: Colors.white,
-                  style: IconButton.styleFrom(
-                    backgroundColor: Colors.black.withValues(alpha: 0.35),
-                  ),
-                  icon: Icon(switch (widget.preferences.seekStepSeconds) {
-                    5 => Icons.replay_5_rounded,
-                    10 => Icons.replay_10_rounded,
-                    30 => Icons.replay_30_rounded,
-                    _ => Icons.fast_rewind_rounded,
-                  }),
-                  onPressed: () =>
-                      _seekRelative(-widget.preferences.seekStepSeconds),
-                ),
-                const SizedBox(width: 24),
-                Material(
-                  color: Colors.black.withValues(alpha: 0.55),
-                  shape: const CircleBorder(),
-                  child: InkWell(
-                    customBorder: const CircleBorder(),
-                    onTap: () {
-                      widget.onTogglePlay();
-                      _scheduleAutoHide();
-                    },
-                    child: SizedBox(
-                      width: 60,
-                      height: 60,
-                      child: Center(
-                        child: state.buffering
-                            ? const SizedBox(
-                                width: 26,
-                                height: 26,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2.5,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : Icon(
-                                state.playing
-                                    ? Icons.pause_rounded
-                                    : Icons.play_arrow_rounded,
-                                size: 36,
-                                color: Colors.white,
-                              ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 24),
-                IconButton(
-                  iconSize: 30,
-                  color: Colors.white,
-                  style: IconButton.styleFrom(
-                    backgroundColor: Colors.black.withValues(alpha: 0.35),
-                  ),
-                  icon: Icon(switch (widget.preferences.seekStepSeconds) {
-                    5 => Icons.forward_5_rounded,
-                    10 => Icons.forward_10_rounded,
-                    30 => Icons.forward_30_rounded,
-                    _ => Icons.fast_forward_rounded,
-                  }),
-                  onPressed: () =>
-                      _seekRelative(widget.preferences.seekStepSeconds),
-                ),
-              ],
-            ),
-          ),
-
           // Bottom gradient bar (YouTube-style 2-row layout keeping the seek bar
-          // safely above the OS bottom swipe-to-Home gesture edge).
+          // safely above the OS bottom swipe-to-Home gesture edge in fullscreen).
           Positioned(
             bottom: 0,
             left: 0,
@@ -894,7 +838,8 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
                   mq.padding.bottom,
                   mq.systemGestureInsets.bottom,
                 );
-                final bottomPad = math.max(bottomInset, 20.0);
+                final bottomPad =
+                    widget.isFullscreen ? math.max(bottomInset, 20.0) : 4.0;
                 final bufferedVal = state.buffered.inMilliseconds
                     .clamp(0, durationMs > 0 ? durationMs : 1)
                     .toDouble();
@@ -913,7 +858,12 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
                     top: false,
                     bottom: false,
                     child: Padding(
-                      padding: EdgeInsets.fromLTRB(12, 14, 8, bottomPad),
+                      padding: EdgeInsets.fromLTRB(
+                        widget.isFullscreen ? 12 : 10,
+                        widget.isFullscreen ? 14 : 4,
+                        widget.isFullscreen ? 8 : 6,
+                        bottomPad,
+                      ),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1056,6 +1006,82 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
                   ),
                 );
               },
+            ),
+          ),
+
+          // Center playback buttons placed above top/bottom bars so Play/Pause
+          // is always tappable even inside a compact 16:9 portrait container.
+          Center(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  iconSize: widget.isFullscreen ? 30 : 24,
+                  color: Colors.white,
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.black.withValues(alpha: 0.35),
+                  ),
+                  icon: Icon(switch (widget.preferences.seekStepSeconds) {
+                    5 => Icons.replay_5_rounded,
+                    10 => Icons.replay_10_rounded,
+                    30 => Icons.replay_30_rounded,
+                    _ => Icons.fast_rewind_rounded,
+                  }),
+                  onPressed: () =>
+                      _seekRelative(-widget.preferences.seekStepSeconds),
+                ),
+                SizedBox(width: widget.isFullscreen ? 24 : 18),
+                Material(
+                  color: Colors.black.withValues(alpha: 0.55),
+                  shape: const CircleBorder(),
+                  child: InkWell(
+                    key: const ValueKey('video-pro-play-pause-btn'),
+                    customBorder: const CircleBorder(),
+                    onTap: () {
+                      widget.onTogglePlay();
+                      _scheduleAutoHide();
+                    },
+                    child: SizedBox(
+                      width: widget.isFullscreen ? 60 : 48,
+                      height: widget.isFullscreen ? 60 : 48,
+                      child: Center(
+                        child: state.buffering
+                            ? SizedBox(
+                                width: widget.isFullscreen ? 26 : 22,
+                                height: widget.isFullscreen ? 26 : 22,
+                                child: const CircularProgressIndicator(
+                                  strokeWidth: 2.5,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : Icon(
+                                state.playing
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                                size: widget.isFullscreen ? 36 : 28,
+                                color: Colors.white,
+                              ),
+                      ),
+                    ),
+                  ),
+                ),
+                SizedBox(width: widget.isFullscreen ? 24 : 18),
+                IconButton(
+                  iconSize: widget.isFullscreen ? 30 : 24,
+                  color: Colors.white,
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.black.withValues(alpha: 0.35),
+                  ),
+                  icon: Icon(switch (widget.preferences.seekStepSeconds) {
+                    5 => Icons.forward_5_rounded,
+                    10 => Icons.forward_10_rounded,
+                    30 => Icons.forward_30_rounded,
+                    _ => Icons.fast_forward_rounded,
+                  }),
+                  onPressed: () =>
+                      _seekRelative(widget.preferences.seekStepSeconds),
+                ),
+              ],
             ),
           ),
         ],
@@ -1226,68 +1252,8 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
             ),
           ),
 
-        // Compact floating time/delta pill for horizontal swipe scrubbing (no bottom bar)
-        if (_dragMode == _DragMode.seek &&
-            _scrubActivated &&
-            _scrubPreviewPosition != null)
-          Positioned(
-            top: 14,
-            left: 0,
-            right: 0,
-            child: IgnorePointer(
-              child: SafeArea(
-                bottom: false,
-                child: Center(
-                  child: Container(
-                    key: const ValueKey('video-pro-scrub-bar'),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.72),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          formatVideoDuration(_scrubPreviewPosition!),
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          _scrubDeltaSeconds >= 0
-                              ? '+${_scrubDeltaSeconds}s'
-                              : '${_scrubDeltaSeconds}s',
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.primary,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          '/ ${formatVideoDuration(state.duration)}',
-                          style: const TextStyle(
-                            color: Colors.white70,
-                            fontSize: 12,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
+        // Horizontal swipe scrubbing updates the seek bar/timestamp silently
+        // without displaying a floating popup.
       ],
     );
   }
@@ -1610,6 +1576,85 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
         ],
       ),
       const SizedBox(height: 14),
+      Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(AppUiTokens.cardRadius),
+          border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s['video_pro_background_playback']!,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    s['video_pro_background_playback_subtitle']!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Switch(
+              key: const ValueKey('video-pro-bg-playback-switch'),
+              value: _prefs.backgroundPlayback,
+              onChanged: (v) =>
+                  _update(_prefs.copyWith(backgroundPlayback: v)),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 8),
+      Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(AppUiTokens.cardRadius),
+          border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s['video_pro_loop_video']!,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    s['video_pro_loop_video_subtitle']!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Switch(
+              key: const ValueKey('video-pro-loop-switch'),
+              value: _prefs.loopVideo,
+              onChanged: (v) => _update(_prefs.copyWith(loopVideo: v)),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 14),
       _SectionLabel(s['video_pro_section_fit']!),
       const SizedBox(height: 8),
       Wrap(
@@ -1701,25 +1746,31 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
         ),
       ],
       const SizedBox(height: 14),
-      _SectionLabel(s['video_pro_section_subtitle_font']!),
-      const SizedBox(height: 8),
-      Wrap(
-        spacing: 6,
-        runSpacing: 6,
-        children: [
-          for (final font in VideoSubtitleFont.values)
-            _buildChoiceChip(
-              context,
-              key: ValueKey('video-sub-font-${font.storageKey}'),
-              label: font == VideoSubtitleFont.system
-                  ? s['video_pro_subtitle_font_system']!
-                  : (settings.locale == AppLocale.vi
-                      ? font.labelVi
-                      : font.labelEn),
-              selected: _prefs.subtitleFont == font,
-              onSelected: () => _update(_prefs.copyWith(subtitleFont: font)),
-            ),
-        ],
+      DecoratedBox(
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(AppUiTokens.cardRadius),
+          border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
+        ),
+        child: _buildGestureRow<VideoSubtitleFont>(
+          context,
+          dropdownKey: const ValueKey('video-sub-font-dropdown'),
+          icon: Icons.font_download_outlined,
+          label: s['video_pro_section_subtitle_font']!,
+          value: _prefs.subtitleFont,
+          options: [
+            for (final font in VideoSubtitleFont.values)
+              (
+                value: font,
+                label: font == VideoSubtitleFont.system
+                    ? s['video_pro_subtitle_font_system']!
+                    : (settings.locale == AppLocale.vi
+                        ? font.labelVi
+                        : font.labelEn),
+              ),
+          ],
+          onChanged: (font) => _update(_prefs.copyWith(subtitleFont: font)),
+        ),
       ),
       const SizedBox(height: 14),
       _SectionLabel(s['video_pro_section_subtitle_size']!),
@@ -1765,6 +1816,7 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
           ),
         ),
       ),
+      const SizedBox(height: 20),
     ];
 
     Widget pane(List<Widget> children) => SingleChildScrollView(
@@ -1842,12 +1894,12 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
                         ? Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Expanded(child: pane(gestures)),
-                              const SizedBox(width: 16),
                               Expanded(child: pane(playback)),
+                              const SizedBox(width: 16),
+                              Expanded(child: pane(gestures)),
                             ],
                           )
-                        : pane([...gestures, ...playback]),
+                        : pane([...playback, ...gestures]),
                   ),
                 ],
               ),

@@ -659,6 +659,11 @@ Map<String, String> viStrings() => {
       'video_pro_exit_fullscreen_tooltip': 'Thoát toàn màn hình',
       'video_pro_close_tooltip': 'Đóng trình phát',
       'video_pro_swipe_hint': 'Vuốt lên để toàn màn hình · Vuốt xuống để thu nhỏ',
+      'video_pro_background_playback': 'Phát dưới nền',
+      'video_pro_background_playback_subtitle':
+          'Tiếp tục phát âm thanh khi chuyển app hoặc khoá màn hình',
+      'video_pro_loop_video': 'Lặp lại video',
+      'video_pro_loop_video_subtitle': 'Tự động phát lại từ đầu khi kết thúc',
       'video_pro_lock_tooltip': 'Khoá màn hình',
       'video_pro_unlock_button': 'Chạm để mở khoá',
       'video_pro_rotate_tooltip': 'Xoay màn hình',
@@ -1348,6 +1353,11 @@ Map<String, String> enStrings() => {
       'video_pro_exit_fullscreen_tooltip': 'Exit fullscreen',
       'video_pro_close_tooltip': 'Close player',
       'video_pro_swipe_hint': 'Swipe up for fullscreen · Swipe down to minimize',
+      'video_pro_background_playback': 'Background playback',
+      'video_pro_background_playback_subtitle':
+          'Keep playing audio when switching apps or locking screen',
+      'video_pro_loop_video': 'Loop video',
+      'video_pro_loop_video_subtitle': 'Automatically replay when video ends',
       'video_pro_lock_tooltip': 'Lock screen',
       'video_pro_unlock_button': 'Tap to unlock',
       'video_pro_rotate_tooltip': 'Rotate screen',

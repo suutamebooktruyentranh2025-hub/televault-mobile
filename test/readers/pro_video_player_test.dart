@@ -240,11 +240,17 @@ void main() {
     await tester.pumpAndSettle();
     final hold = find.byKey(const ValueKey('video-pro-gesture-hold'));
     final speed = find.byKey(const ValueKey('video-pro-speed-1.5'));
+    final bgSwitch = find.byKey(const ValueKey('video-pro-bg-playback-switch'));
+    final loopSwitch = find.byKey(const ValueKey('video-pro-loop-switch'));
+    final fit = find.byKey(const ValueKey('video-pro-fit-cover'));
     final close = find.byIcon(Icons.close_rounded);
-    expect(tester.getTopLeft(speed).dy, greaterThan(tester.getBottomLeft(hold).dy));
+    expect(tester.getTopLeft(bgSwitch).dy, greaterThan(tester.getBottomLeft(speed).dy));
+    expect(tester.getTopLeft(loopSwitch).dy, greaterThan(tester.getBottomLeft(bgSwitch).dy));
+    expect(tester.getTopLeft(fit).dy, greaterThan(tester.getBottomLeft(loopSwitch).dy));
+    expect(tester.getTopLeft(hold).dy, greaterThan(tester.getBottomLeft(speed).dy));
     tester.view.physicalSize = const Size(844, 390);
     await tester.pumpAndSettle();
-    expect(tester.getTopLeft(speed).dx, greaterThan(tester.getTopRight(hold).dx));
+    expect(tester.getTopLeft(hold).dx, greaterThan(tester.getTopRight(speed).dx));
     expect(tester.getSize(find.byType(BottomSheet)).height, greaterThan(330));
     await tester.tap(speed);
     await tester.pumpAndSettle();
@@ -473,25 +479,17 @@ void main() {
       expect(seeks, isEmpty);
       expect(find.byKey(const ValueKey('video-pro-scrub-bar')), findsNothing);
 
-      // Real horizontal drag shows compact time/delta pill without a bottom progress strip and commits seek on release.
+      // Real horizontal drag commits seek on release without showing any scrub popup.
       final gesture = await tester.startGesture(const Offset(260, 120));
       await gesture.moveBy(const Offset(30, 0));
       await tester.pump();
       await gesture.moveBy(const Offset(90, 0));
       await tester.pump();
-      final scrubFinder = find.byKey(const ValueKey('video-pro-scrub-bar'));
-      expect(scrubFinder, findsOneWidget);
-      expect(
-        find.descendant(
-          of: scrubFinder,
-          matching: find.byType(LinearProgressIndicator),
-        ),
-        findsNothing,
-      );
+      expect(find.byKey(const ValueKey('video-pro-scrub-bar')), findsNothing);
       await gesture.up();
       await tester.pumpAndSettle();
       expect(seeks, isNotEmpty);
-      expect(scrubFinder, findsNothing);
+      expect(find.byKey(const ValueKey('video-pro-scrub-bar')), findsNothing);
     },
   );
 

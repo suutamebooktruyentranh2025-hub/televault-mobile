@@ -1,9 +1,13 @@
 package com.televault.televault
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -22,6 +26,8 @@ class MainActivity : FlutterFragmentActivity() {
     private val thumbExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var ytDlpPlatform: YtDlpPlatform? = null
+    private var bgPlaybackChannel: MethodChannel? = null
+    private var requestedNotificationPermission = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -47,9 +53,85 @@ class MainActivity : FlutterFragmentActivity() {
                 else -> result.notImplemented()
             }
         }
+        bgPlaybackChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.televault.televault/background_playback",
+        ).also { channel ->
+            BackgroundMediaService.onMediaAction = { action ->
+                mainHandler.post {
+                    channel.invokeMethod("mediaAction", mapOf("action" to action))
+                }
+            }
+            channel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "start", "update" -> {
+                        val isStart = call.method == "start"
+                        if (isStart &&
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !requestedNotificationPermission &&
+                            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            requestedNotificationPermission = true
+                            requestPermissions(
+                                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                42072,
+                            )
+                        }
+                        val title = call.argument<String>("title") ?: "TeleVault"
+                        val playing = call.argument<Boolean>("playing") ?: true
+                        val positionMs = (call.argument<Number>("positionMs") ?: 0L).toLong()
+                        val durationMs = (call.argument<Number>("durationMs") ?: 0L).toLong()
+                        val artwork = call.argument<ByteArray>("artwork")
+                        if (artwork != null && artwork.isNotEmpty()) {
+                            BackgroundMediaService.pendingArtwork = artwork
+                        }
+                        val intent = Intent(applicationContext, BackgroundMediaService::class.java).apply {
+                            action = if (isStart) {
+                                BackgroundMediaService.ACTION_START
+                            } else {
+                                BackgroundMediaService.ACTION_UPDATE
+                            }
+                            putExtra(BackgroundMediaService.EXTRA_TITLE, title)
+                            putExtra(BackgroundMediaService.EXTRA_PLAYING, playing)
+                            putExtra(BackgroundMediaService.EXTRA_POSITION_MS, positionMs)
+                            putExtra(BackgroundMediaService.EXTRA_DURATION_MS, durationMs)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isStart) {
+                            applicationContext.startForegroundService(intent)
+                        } else {
+                            applicationContext.startService(intent)
+                        }
+                        result.success(null)
+                    }
+                    "stop" -> {
+                        BackgroundMediaService.pendingArtwork = null
+                        val intent = Intent(applicationContext, BackgroundMediaService::class.java).apply {
+                            action = BackgroundMediaService.ACTION_STOP
+                        }
+                        applicationContext.stopService(intent)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(BackgroundMediaService.EXTRA_OPEN_PLAYER, false)) {
+            mainHandler.post {
+                bgPlaybackChannel?.invokeMethod("openPlayer", null)
+            }
+        }
     }
 
     override fun onDestroy() {
+        BackgroundMediaService.onMediaAction = null
+        bgPlaybackChannel?.setMethodCallHandler(null)
+        bgPlaybackChannel = null
         ytDlpPlatform?.dispose()
         ytDlpPlatform = null
         thumbExecutor.shutdownNow()
