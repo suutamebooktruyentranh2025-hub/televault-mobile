@@ -28,6 +28,9 @@ import CommonCrypto
                                            binaryMessenger: registrar.messenger())
       BackgroundPlaybackHandler.channel = bgChannel
       bgChannel.setMethodCallHandler(BackgroundPlaybackHandler.handle)
+      FlutterMethodChannel(name: "com.televault.televault/device_media_controls",
+                           binaryMessenger: registrar.messenger())
+        .setMethodCallHandler(DeviceMediaControlsHandler.handle)
     }
   }
 }
@@ -115,6 +118,60 @@ private enum BackgroundPlaybackHandler {
       result(nil)
     default:
       result(FlutterMethodNotImplemented)
+    }
+  }
+}
+
+private enum DeviceMediaControlsHandler {
+  static var savedBrightness: CGFloat?
+  static var hiddenVolumeView: MPVolumeView?
+
+  static func volumeSlider() -> UISlider? {
+    if hiddenVolumeView == nil {
+      let view = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
+      view.alpha = 0.001
+      if let window = UIApplication.shared.connectedScenes
+        .compactMap({ $0 as? UIWindowScene })
+        .flatMap({ $0.windows })
+        .first(where: { $0.isKeyWindow }) {
+        window.addSubview(view)
+      }
+      hiddenVolumeView = view
+    }
+    return hiddenVolumeView?.subviews.first(where: { $0 is UISlider }) as? UISlider
+  }
+
+  static func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any] ?? [:]
+    DispatchQueue.main.async {
+      switch call.method {
+      case "getVolume":
+        result(Double(AVAudioSession.sharedInstance().outputVolume))
+      case "setVolume":
+        let raw = (args["volume"] as? NSNumber)?.doubleValue ?? 0.5
+        let clamped = Float(max(0.0, min(1.0, raw)))
+        if let slider = volumeSlider() {
+          slider.value = clamped
+        }
+        result(nil)
+      case "getBrightness":
+        result(Double(max(0.01, min(1.0, UIScreen.main.brightness))))
+      case "setBrightness":
+        if savedBrightness == nil {
+          savedBrightness = UIScreen.main.brightness
+        }
+        let raw = (args["brightness"] as? NSNumber)?.doubleValue ?? 1.0
+        UIScreen.main.brightness = CGFloat(max(0.01, min(1.0, raw)))
+        result(nil)
+      case "resetBrightness":
+        if let orig = savedBrightness {
+          UIScreen.main.brightness = orig
+          savedBrightness = nil
+        }
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
     }
   }
 }

@@ -1,6 +1,9 @@
+import '../models/vault_entry.dart';
+
 const int kVideoResumeEndMarginMs = 3000;
 const int kVideoResumeSeekToleranceMs = 1500;
 const int kVideoResumeMinToastMs = 5000;
+const int kVideoPrematureEofMarginMs = 5000;
 
 /// Resolves the initial resume position in milliseconds from a saved record.
 ///
@@ -84,4 +87,54 @@ bool shouldRecoverFromUnexpectedReset({
   if (durationMs <= 0) return false;
   if (lastPositionMs >= durationMs - kVideoResumeEndMarginMs) return false;
   return currentPositionMs < resetThresholdMs;
+}
+
+/// Returns true when a stream reports EOF/completed while playback was still
+/// meaningfully before the end of the video (indicating an aborted HTTP Range
+/// socket or network stall rather than natural completion).
+bool isPrematureStreamEnd({
+  required int lastPositionMs,
+  required int durationMs,
+  int endMarginMs = kVideoPrematureEofMarginMs,
+}) {
+  if (durationMs <= endMarginMs) return false;
+  return lastPositionMs > kVideoResumeSeekToleranceMs &&
+      lastPositionMs < durationMs - endMarginMs;
+}
+
+/// Returns true when a streaming player unexpectedly jumps back near `00:00`
+/// mid-playback (e.g. `loop-file=yes` reacting to an aborted HTTP socket EOF).
+bool isUnexpectedMidStreamLoopReset({
+  required bool streaming,
+  required int currentPositionMs,
+  required int lastPositionMs,
+  required int durationMs,
+  required bool userHasSeeked,
+  int resetThresholdMs = kVideoResumeSeekToleranceMs,
+  int endMarginMs = kVideoPrematureEofMarginMs,
+}) {
+  if (!streaming || userHasSeeked) return false;
+  if (currentPositionMs >= resetThresholdMs) return false;
+  return isPrematureStreamEnd(
+    lastPositionMs: lastPositionMs,
+    durationMs: durationMs,
+    endMarginMs: endMarginMs,
+  );
+}
+
+/// Returns the next sibling video after [currentMessageId] when auto-play next
+/// is enabled and single-video looping is disabled.
+VaultEntry? resolveNextSiblingVideo({
+  required List<VaultEntry> siblingVideos,
+  required int currentMessageId,
+  required bool autoPlayNext,
+  required bool loopVideo,
+}) {
+  if (!autoPlayNext || loopVideo || siblingVideos.length < 2) return null;
+  final currentIndex =
+      siblingVideos.indexWhere((e) => e.messageId == currentMessageId);
+  if (currentIndex < 0 || currentIndex + 1 >= siblingVideos.length) {
+    return null;
+  }
+  return siblingVideos[currentIndex + 1];
 }

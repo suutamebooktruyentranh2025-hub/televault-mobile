@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:televault/models/video_player_preferences.dart';
 import 'package:televault/services/readers/background_playback_platform.dart';
+import 'package:televault/services/readers/device_media_controls_platform.dart';
 
 void main() {
   group('VideoPlayerPreferences.backgroundPlayback', () {
@@ -24,6 +25,7 @@ void main() {
       });
       expect(legacy.backgroundPlayback, isFalse);
       expect(legacy.loopVideo, isFalse);
+      expect(legacy.autoPlayNext, isTrue);
     });
 
     test('loopVideo defaults to false and round-trips through JSON and copyWith',
@@ -38,6 +40,55 @@ void main() {
       final decoded = VideoPlayerPreferences.fromJson(looping.toJson());
       expect(decoded, looping);
       expect(decoded.hashCode, looping.hashCode);
+    });
+
+    test('autoPlayNext defaults to true and round-trips through JSON and copyWith',
+        () {
+      const defaults = VideoPlayerPreferences();
+      expect(defaults.autoPlayNext, isTrue);
+
+      final disabled = defaults.copyWith(autoPlayNext: false);
+      expect(disabled.autoPlayNext, isFalse);
+      expect(disabled, isNot(defaults));
+
+      final decoded = VideoPlayerPreferences.fromJson(disabled.toJson());
+      expect(decoded, disabled);
+      expect(decoded.hashCode, disabled.hashCode);
+    });
+
+    test('loopVideo and autoPlayNext are mutually exclusive', () {
+      const defaults = VideoPlayerPreferences();
+      expect(defaults.loopVideo, isFalse);
+      expect(defaults.autoPlayNext, isTrue);
+
+      final looping = defaults.copyWith(loopVideo: true);
+      expect(looping.loopVideo, isTrue);
+      expect(looping.autoPlayNext, isFalse);
+
+      final backToAutoPlay = looping.copyWith(autoPlayNext: true);
+      expect(backToAutoPlay.autoPlayNext, isTrue);
+      expect(backToAutoPlay.loopVideo, isFalse);
+
+      final bothOff = backToAutoPlay.copyWith(autoPlayNext: false);
+      expect(bothOff.autoPlayNext, isFalse);
+      expect(bothOff.loopVideo, isFalse);
+
+      final loopOff = looping.copyWith(loopVideo: false);
+      expect(loopOff.loopVideo, isFalse);
+      expect(loopOff.autoPlayNext, isFalse);
+
+      final legacyLoop = VideoPlayerPreferences.fromJson(const {
+        'loopVideo': true,
+      });
+      expect(legacyLoop.loopVideo, isTrue);
+      expect(legacyLoop.autoPlayNext, isFalse);
+
+      final bothTrueJson = VideoPlayerPreferences.fromJson(const {
+        'loopVideo': true,
+        'autoPlayNext': true,
+      });
+      expect(bothTrueJson.loopVideo, isTrue);
+      expect(bothTrueJson.autoPlayNext, isFalse);
     });
   });
 
@@ -142,5 +193,20 @@ void main() {
       ('stop', null),
       ('seek', 12345),
     ]);
+  });
+
+  test('DeviceMediaControlsPlatform safely handles desktop calls', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final vol = await DeviceMediaControlsPlatform.getSystemVolume();
+    final br = await DeviceMediaControlsPlatform.getScreenBrightness();
+    final setVol = await DeviceMediaControlsPlatform.setSystemVolume(0.7);
+    final setBr = await DeviceMediaControlsPlatform.setScreenBrightness(0.8);
+    await DeviceMediaControlsPlatform.resetScreenBrightness();
+    if (!DeviceMediaControlsPlatform.isSupported) {
+      expect(vol, isNull);
+      expect(br, isNull);
+      expect(setVol, isFalse);
+      expect(setBr, isFalse);
+    }
   });
 }

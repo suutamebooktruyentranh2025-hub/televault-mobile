@@ -17,6 +17,8 @@ class TelegramVideoSource {
     required List<VaultFilePart> parts,
     this.previewBudget,
     this.cacheBudget = 64 * 1024 * 1024,
+    this.stallKickInterval = const Duration(seconds: 8),
+    this.stallTimeout = const Duration(seconds: 45),
   }) : _parts = [...parts]..sort((a, b) => a.offset.compareTo(b.offset)) {
     var end = 0;
     for (final part in _parts) {
@@ -35,6 +37,8 @@ class TelegramVideoSource {
   final int size;
   final int cacheBudget;
   final int? previewBudget;
+  final Duration stallKickInterval;
+  final Duration stallTimeout;
   int _requestedBytes = 0;
 
   int _reserve(int wanted) {
@@ -89,6 +93,16 @@ class TelegramVideoSource {
         windowSize,
         previewBudget == null ? null : _reserve,
         closed,
+        stallKickInterval: stallKickInterval,
+        stallTimeout: stallTimeout,
+        onStallRefresh: () async {
+          try {
+            final refreshed = await resolve(part.messageId);
+            if (!closed()) _ids[part.messageId] = Future<int>.value(refreshed);
+          } catch (_) {
+            // Best-effort file_reference refresh on stall.
+          }
+        },
       );
       if (closed()) throw StateError('Closed video');
       result.add(bytes);
@@ -156,10 +170,23 @@ class _Window {
     int size,
     int windowSize,
     int Function(int)? reserve,
-    bool Function() closed,
-  ) {
+    bool Function() closed, {
+    Duration stallKickInterval = const Duration(seconds: 8),
+    Duration stallTimeout = const Duration(seconds: 45),
+    Future<void> Function()? onStallRefresh,
+  }) {
     final next = _tail.then(
-      (_) => _read(start, length, size, windowSize, reserve, closed),
+      (_) => _read(
+        start,
+        length,
+        size,
+        windowSize,
+        reserve,
+        closed,
+        stallKickInterval: stallKickInterval,
+        stallTimeout: stallTimeout,
+        onStallRefresh: onStallRefresh,
+      ),
     );
     _tail = next.then<void>((_) {}, onError: (Object _) {});
     return next;
@@ -171,12 +198,17 @@ class _Window {
     int size,
     int windowSize,
     int Function(int)? reserve,
-    bool Function() closed,
-  ) async {
+    bool Function() closed, {
+    required Duration stallKickInterval,
+    required Duration stallTimeout,
+    Future<void> Function()? onStallRefresh,
+  }) async {
     final output = BytesBuilder(copy: false);
     var offset = start;
     var transientErrors = 0;
     final timer = Stopwatch()..start();
+    var lastKickMs = 0;
+    var kickCount = 0;
     var wake = Completer<void>();
     final sub = td.updates.listen((event) {
       if (event['@type'] == 'updateFile' &&
@@ -188,7 +220,7 @@ class _Window {
     try {
       while (offset < start + length) {
         if (closed()) throw StateError('Closed video');
-        if (timer.elapsed > const Duration(seconds: 30)) {
+        if (timer.elapsed > stallTimeout) {
           throw TimeoutException('Video stalled');
         }
         final Map<String, dynamic> file;
@@ -269,6 +301,8 @@ class _Window {
           output.add(bytes);
           offset += bytes.length;
           timer.reset();
+          lastKickMs = 0;
+          kickCount = 0;
           continue;
         }
         if (!complete && local['can_be_downloaded'] == false) {
@@ -277,6 +311,35 @@ class _Window {
         // The thumbnail decoder must never redirect a foreground stream.
         if (reserve != null && (users > 1 || td.hasFullDownload(id))) {
           throw StateError('Video is already in use');
+        }
+        if (!td.hasFullDownload(id) &&
+            prefix == 0 &&
+            _requested &&
+            timer.elapsedMilliseconds - lastKickMs >=
+                stallKickInterval.inMilliseconds) {
+          kickCount++;
+          try {
+            await _send('cancelDownloadFile', {'only_if_pending': false});
+          } catch (_) {
+            // Best-effort cancel so TDLib resets an active stalled download.
+          }
+          try {
+            await onStallRefresh?.call();
+          } catch (_) {
+            // Best-effort file_reference refresh.
+          }
+          if (kickCount >= 2) {
+            try {
+              await td.send({
+                '@type': 'setNetworkType',
+                'type': {'@type': 'networkTypeOther'},
+              });
+            } catch (_) {
+              // Best-effort DC socket reset on persistent stall.
+            }
+          }
+          if (closed()) throw StateError('Closed video');
+          _requested = false;
         }
         if (!td.hasFullDownload(id) &&
             prefix == 0 &&
@@ -289,6 +352,7 @@ class _Window {
           _start = offset;
           _end = offset + amount;
           _requested = true;
+          lastKickMs = timer.elapsedMilliseconds;
           final Map<String, dynamic> response;
           try {
             response = await _send('downloadFile', {
@@ -314,10 +378,10 @@ class _Window {
             continue;
           }
         }
-        await wake.future.timeout(
-          const Duration(milliseconds: 250),
-          onTimeout: () {},
-        );
+        final wakeTimeout = stallKickInterval < const Duration(milliseconds: 250)
+            ? stallKickInterval
+            : const Duration(milliseconds: 250);
+        await wake.future.timeout(wakeTimeout, onTimeout: () {});
         wake = Completer<void>();
       }
       return output.takeBytes();

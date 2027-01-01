@@ -1,15 +1,19 @@
 package com.televault.televault
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -114,6 +118,66 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                     else -> result.notImplemented()
                 }
+            }
+        }
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.televault.televault/device_media_controls",
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getVolume" -> {
+                    val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    if (am == null) {
+                        result.success(null)
+                    } else {
+                        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        result.success(if (max > 0) cur.toDouble() / max.toDouble() else 0.0)
+                    }
+                }
+                "setVolume" -> {
+                    val raw = (call.argument<Number>("volume")?.toDouble() ?: 0.0).coerceIn(0.0, 1.0)
+                    val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    if (am != null) {
+                        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        val target = (raw * max).roundToInt().coerceIn(0, max)
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+                    }
+                    result.success(null)
+                }
+                "getBrightness" -> {
+                    val attr = window.attributes.screenBrightness
+                    if (attr >= 0f) {
+                        result.success(attr.toDouble().coerceIn(0.01, 1.0))
+                    } else {
+                        val sys = try {
+                            Settings.System.getInt(
+                                contentResolver,
+                                Settings.System.SCREEN_BRIGHTNESS,
+                                128,
+                            )
+                        } catch (_: Throwable) {
+                            128
+                        }
+                        result.success((sys / 255.0).coerceIn(0.01, 1.0))
+                    }
+                }
+                "setBrightness" -> {
+                    val raw = (call.argument<Number>("brightness")?.toDouble() ?: 1.0)
+                        .toFloat()
+                        .coerceIn(0.01f, 1.0f)
+                    window.attributes = window.attributes.apply {
+                        screenBrightness = raw
+                    }
+                    result.success(null)
+                }
+                "resetBrightness" -> {
+                    window.attributes = window.attributes.apply {
+                        screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    }
+                    result.success(null)
+                }
+                else -> result.notImplemented()
             }
         }
     }

@@ -664,6 +664,9 @@ Map<String, String> viStrings() => {
           'Tiếp tục phát âm thanh khi chuyển app hoặc khoá màn hình',
       'video_pro_loop_video': 'Lặp lại video',
       'video_pro_loop_video_subtitle': 'Tự động phát lại từ đầu khi kết thúc',
+      'video_pro_auto_play_next': 'Tự động phát tiếp',
+      'video_pro_auto_play_next_subtitle':
+          'Tự chuyển sang video kế tiếp trong thư mục khi kết thúc',
       'video_pro_lock_tooltip': 'Khoá màn hình',
       'video_pro_unlock_button': 'Chạm để mở khoá',
       'video_pro_rotate_tooltip': 'Xoay màn hình',
@@ -690,6 +693,8 @@ Map<String, String> viStrings() => {
       'video_pro_hold_playing': 'Đang phát',
       'video_pro_hold_holding_pause': 'Giữ để tạm dừng',
       'video_pro_hold_speed_2x': '2.0x',
+      'video_pro_hold_speed_2x_locked': 'Đã khóa tốc độ 2x',
+      'video_pro_hold_speed_normal': 'Tốc độ bình thường',
     };
 
 Map<String, String> enStrings() => {
@@ -1358,6 +1363,9 @@ Map<String, String> enStrings() => {
           'Keep playing audio when switching apps or locking screen',
       'video_pro_loop_video': 'Loop video',
       'video_pro_loop_video_subtitle': 'Automatically replay when video ends',
+      'video_pro_auto_play_next': 'Auto-play next',
+      'video_pro_auto_play_next_subtitle':
+          'Automatically play the next video in the folder when finished',
       'video_pro_lock_tooltip': 'Lock screen',
       'video_pro_unlock_button': 'Tap to unlock',
       'video_pro_rotate_tooltip': 'Rotate screen',
@@ -1384,6 +1392,8 @@ Map<String, String> enStrings() => {
       'video_pro_hold_playing': 'Playing',
       'video_pro_hold_holding_pause': 'Holding to pause',
       'video_pro_hold_speed_2x': '2.0x',
+      'video_pro_hold_speed_2x_locked': '2x speed locked',
+      'video_pro_hold_speed_normal': 'Normal speed',
     };
 
 Map<String, String> stringsFor(AppLocale locale) => switch (locale) {

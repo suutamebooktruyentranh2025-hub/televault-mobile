@@ -174,6 +174,7 @@ class VideoPlayerPreferences {
     this.subtitleFontSize = defaultSubtitleFontSize,
     this.backgroundPlayback = false,
     this.loopVideo = false,
+    this.autoPlayNext = true,
     bool? brightnessGesture,
     bool? volumeGesture,
     bool? seekGesture,
@@ -218,6 +219,7 @@ class VideoPlayerPreferences {
   final double subtitleFontSize;
   final bool backgroundPlayback;
   final bool loopVideo;
+  final bool autoPlayNext;
 
   final bool? _legacyBrightness;
   final bool? _legacyVolume;
@@ -291,6 +293,7 @@ class VideoPlayerPreferences {
     double? subtitleFontSize,
     bool? backgroundPlayback,
     bool? loopVideo,
+    bool? autoPlayNext,
   }) {
     final nextStep = seekStepSeconds ?? this.seekStepSeconds;
     final rawSpeed = playbackSpeed ?? this.playbackSpeed;
@@ -325,6 +328,15 @@ class VideoPlayerPreferences {
                 ? VideoDoubleTapAction.seek
                 : VideoDoubleTapAction.off)
             : effectiveDoubleTapAction);
+    var nextLoop = loopVideo ?? this.loopVideo;
+    var nextAutoPlayNext = autoPlayNext ?? this.autoPlayNext;
+    if (loopVideo == true && autoPlayNext != true) {
+      nextAutoPlayNext = false;
+    } else if (autoPlayNext == true && loopVideo != true) {
+      nextLoop = false;
+    } else if (nextLoop && nextAutoPlayNext) {
+      nextAutoPlayNext = false;
+    }
     return VideoPlayerPreferences(
       holdAction: holdAction ?? this.holdAction,
       doubleTapAction: nextDoubleTap,
@@ -338,7 +350,8 @@ class VideoPlayerPreferences {
       subtitleFont: subtitleFont ?? this.subtitleFont,
       subtitleFontSize: nextSubSize,
       backgroundPlayback: backgroundPlayback ?? this.backgroundPlayback,
-      loopVideo: loopVideo ?? this.loopVideo,
+      loopVideo: nextLoop,
+      autoPlayNext: nextAutoPlayNext,
     );
   }
 
@@ -355,6 +368,7 @@ class VideoPlayerPreferences {
         'subtitleFontSize': subtitleFontSize,
         'backgroundPlayback': backgroundPlayback,
         'loopVideo': loopVideo,
+        'autoPlayNext': autoPlayNext,
       };
 
   factory VideoPlayerPreferences.fromJson(Map<String, dynamic> json) {
@@ -412,6 +426,10 @@ class VideoPlayerPreferences {
         ? rawSubSize.clamp(minSubtitleFontSize, maxSubtitleFontSize).toDouble()
         : defaultSubtitleFontSize;
 
+    final parsedLoop = json['loopVideo'] as bool? ?? false;
+    final parsedAutoPlayNext =
+        parsedLoop ? false : (json['autoPlayNext'] as bool? ?? true);
+
     return VideoPlayerPreferences(
       holdAction: hold,
       doubleTapAction: doubleTap,
@@ -426,7 +444,8 @@ class VideoPlayerPreferences {
       ),
       subtitleFontSize: subSize,
       backgroundPlayback: json['backgroundPlayback'] as bool? ?? false,
-      loopVideo: json['loopVideo'] as bool? ?? false,
+      loopVideo: parsedLoop,
+      autoPlayNext: parsedAutoPlayNext,
     );
   }
 
@@ -446,7 +465,8 @@ class VideoPlayerPreferences {
             other.subtitleFont == subtitleFont &&
             other.subtitleFontSize == subtitleFontSize &&
             other.backgroundPlayback == backgroundPlayback &&
-            other.loopVideo == loopVideo);
+            other.loopVideo == loopVideo &&
+            other.autoPlayNext == autoPlayNext);
   }
 
   @override
@@ -463,5 +483,6 @@ class VideoPlayerPreferences {
         subtitleFontSize,
         backgroundPlayback,
         loopVideo,
+        autoPlayNext,
       );
 }

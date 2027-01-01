@@ -7,6 +7,27 @@ import 'vault_entry.dart';
 
 enum StreamRecovery { retry, download }
 
+/// Executes a user-selected [StreamRecovery] action after a video stream error.
+///
+/// For [StreamRecovery.download], closes the active overlay (if any), enqueues
+/// the download, and navigates to the Transfers tab without blocking on a modal
+/// progress dialog.
+Future<void> handleStreamRecoveryAction({
+  required StreamRecovery action,
+  required Future<void> Function() closeOverlay,
+  required Future<void> Function() onRetry,
+  required Future<void> Function() onEnqueueDownload,
+  required VoidCallback onOpenTransfers,
+}) async {
+  await closeOverlay();
+  if (action == StreamRecovery.retry) {
+    await onRetry();
+  } else if (action == StreamRecovery.download) {
+    await onEnqueueDownload();
+    onOpenTransfers();
+  }
+}
+
 enum VideoPresentationMode { mini, expanded, fullscreen }
 
 class ActiveVideoSession {

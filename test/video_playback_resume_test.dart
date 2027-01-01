@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:televault/models/reading_progress.dart';
+import 'package:televault/models/vault_entry.dart';
 import 'package:televault/services/index_db.dart';
 import 'package:televault/utils/file_viewer_kind.dart';
 import 'package:televault/utils/video_playback_resume.dart';
@@ -303,6 +304,57 @@ void main() {
     });
   });
 
+  group('isPrematureStreamEnd & isUnexpectedMidStreamLoopReset', () {
+    test('detects aborted stream EOF mid-video', () {
+      expect(
+        isPrematureStreamEnd(lastPositionMs: 42000, durationMs: 180000),
+        isTrue,
+      );
+      expect(
+        isUnexpectedMidStreamLoopReset(
+          streaming: true,
+          currentPositionMs: 0,
+          lastPositionMs: 42000,
+          durationMs: 180000,
+          userHasSeeked: false,
+        ),
+        isTrue,
+      );
+    });
+
+    test('ignores genuine EOF, short clips, local files, and manual seek to 0',
+        () {
+      expect(
+        isPrematureStreamEnd(lastPositionMs: 176500, durationMs: 180000),
+        isFalse,
+      );
+      expect(
+        isPrematureStreamEnd(lastPositionMs: 2500, durationMs: 4000),
+        isFalse,
+      );
+      expect(
+        isUnexpectedMidStreamLoopReset(
+          streaming: false,
+          currentPositionMs: 0,
+          lastPositionMs: 42000,
+          durationMs: 180000,
+          userHasSeeked: false,
+        ),
+        isFalse,
+      );
+      expect(
+        isUnexpectedMidStreamLoopReset(
+          streaming: true,
+          currentPositionMs: 0,
+          lastPositionMs: 42000,
+          durationMs: 180000,
+          userHasSeeked: true,
+        ),
+        isFalse,
+      );
+    });
+  });
+
   group('IndexDb reading_progress round-trip', () {
     late Directory tempDir;
     late IndexDb db;
@@ -372,6 +424,87 @@ void main() {
           savedDurationMs: loadedDone.totalInt,
         ),
         0,
+      );
+    });
+  });
+
+  group('resolveNextSiblingVideo', () {
+    VaultEntry ep(int id) => VaultEntry(
+          messageId: id,
+          path: '/Shows/ep_$id.mp4',
+          size: 1024,
+          sha256: '',
+          mtime: DateTime.utc(2027, 1, 1),
+        );
+
+    final list = [ep(1), ep(2), ep(3)];
+
+    test('returns next video when enabled, not looping, and not last', () {
+      final next = resolveNextSiblingVideo(
+        siblingVideos: list,
+        currentMessageId: 1,
+        autoPlayNext: true,
+        loopVideo: false,
+      );
+      expect(next?.messageId, 2);
+
+      final next2 = resolveNextSiblingVideo(
+        siblingVideos: list,
+        currentMessageId: 2,
+        autoPlayNext: true,
+        loopVideo: false,
+      );
+      expect(next2?.messageId, 3);
+    });
+
+    test('returns null on last video, when disabled, or when looping', () {
+      expect(
+        resolveNextSiblingVideo(
+          siblingVideos: list,
+          currentMessageId: 3,
+          autoPlayNext: true,
+          loopVideo: false,
+        ),
+        isNull,
+      );
+      expect(
+        resolveNextSiblingVideo(
+          siblingVideos: list,
+          currentMessageId: 1,
+          autoPlayNext: false,
+          loopVideo: false,
+        ),
+        isNull,
+      );
+      expect(
+        resolveNextSiblingVideo(
+          siblingVideos: list,
+          currentMessageId: 1,
+          autoPlayNext: true,
+          loopVideo: true,
+        ),
+        isNull,
+      );
+    });
+
+    test('returns null when list has < 2 items or current id is missing', () {
+      expect(
+        resolveNextSiblingVideo(
+          siblingVideos: [ep(1)],
+          currentMessageId: 1,
+          autoPlayNext: true,
+          loopVideo: false,
+        ),
+        isNull,
+      );
+      expect(
+        resolveNextSiblingVideo(
+          siblingVideos: list,
+          currentMessageId: 99,
+          autoPlayNext: true,
+          loopVideo: false,
+        ),
+        isNull,
       );
     });
   });

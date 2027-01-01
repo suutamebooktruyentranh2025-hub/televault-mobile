@@ -11,12 +11,14 @@ class VaultVideoThumbnail extends StatefulWidget {
   final int chatId;
   final VaultEntry entry;
   final Widget placeholder;
+  final OfflineThumbnailService? service;
 
   const VaultVideoThumbnail({
     super.key,
     required this.chatId,
     required this.entry,
     required this.placeholder,
+    this.service,
   });
 
   @override
@@ -26,9 +28,7 @@ class VaultVideoThumbnail extends StatefulWidget {
 class _VaultVideoThumbnailState extends State<VaultVideoThumbnail> {
   Object? _request;
 
-  @override
-  Widget build(BuildContext context) {
-    final service = context.watch<OfflineThumbnailService?>();
+  Widget _buildForService(OfflineThumbnailService? service) {
     final entry = widget.entry;
     final chat = widget.chatId;
     if (service == null || (entry.isEncrypted && !service.isVaultUnlocked)) {
@@ -67,5 +67,17 @@ class _VaultVideoThumbnailState extends State<VaultVideoThumbnail> {
       fit: BoxFit.cover,
       errorBuilder: (_, __, ___) => widget.placeholder,
     );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final explicitService = widget.service;
+    if (explicitService != null) {
+      return ListenableBuilder(
+        listenable: explicitService,
+        builder: (_, __) => _buildForService(explicitService),
+      );
+    }
+    return _buildForService(context.watch<OfflineThumbnailService?>());
   }
 }

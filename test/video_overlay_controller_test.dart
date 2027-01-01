@@ -128,4 +128,34 @@ void main() {
       expect(closedEnc, 1);
     });
   });
+
+  group('handleStreamRecoveryAction', () {
+    test('download closes overlay, enqueues download, and opens transfers in order',
+        () async {
+      final calls = <String>[];
+      await handleStreamRecoveryAction(
+        action: StreamRecovery.download,
+        closeOverlay: () async => calls.add('close'),
+        onRetry: () async => calls.add('retry'),
+        onEnqueueDownload: () async => calls.add('enqueue'),
+        onOpenTransfers: () => calls.add('transfers'),
+      );
+
+      expect(calls, ['close', 'enqueue', 'transfers']);
+    });
+
+    test('retry closes overlay and retries without enqueueing or opening transfers',
+        () async {
+      final calls = <String>[];
+      await handleStreamRecoveryAction(
+        action: StreamRecovery.retry,
+        closeOverlay: () async => calls.add('close'),
+        onRetry: () async => calls.add('retry'),
+        onEnqueueDownload: () async => calls.add('enqueue'),
+        onOpenTransfers: () => calls.add('transfers'),
+      );
+
+      expect(calls, ['close', 'retry']);
+    });
+  });
 }

@@ -68,6 +68,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _biometricBusy = false;
   bool _videoBackgroundPlayback = false;
   bool _videoLoop = false;
+  bool _videoAutoPlayNext = true;
   VideoPlayerPreferences _videoPrefs = const VideoPlayerPreferences();
   TvencAutoLockPolicy _tvencPolicy = TvencAutoLockPolicy.after5Min;
 
@@ -210,6 +211,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _videoPrefs = videoPrefs;
         _videoBackgroundPlayback = videoPrefs.backgroundPlayback;
         _videoLoop = videoPrefs.loopVideo;
+        _videoAutoPlayNext = videoPrefs.autoPlayNext;
       });
     } catch (_) {}
   }
@@ -235,7 +237,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final next = _videoPrefs.copyWith(loopVideo: enabled);
     setState(() {
       _videoPrefs = next;
-      _videoLoop = enabled;
+      _videoLoop = next.loopVideo;
+      _videoAutoPlayNext = next.autoPlayNext;
+    });
+    if (session.hasBoot) {
+      await session.boot.db.setVideoPlayerPreferences(next);
+    }
+  }
+
+  Future<void> _setVideoAutoPlayNext(
+    SessionProvider session,
+    bool enabled,
+  ) async {
+    final next = _videoPrefs.copyWith(autoPlayNext: enabled);
+    setState(() {
+      _videoPrefs = next;
+      _videoLoop = next.loopVideo;
+      _videoAutoPlayNext = next.autoPlayNext;
     });
     if (session.hasBoot) {
       await session.boot.db.setVideoPlayerPreferences(next);
@@ -1359,6 +1377,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ),
                             value: _videoLoop,
                             onChanged: (v) => _setVideoLoop(session, v),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  s['video_pro_auto_play_next']!,
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  s['video_pro_auto_play_next_subtitle']!,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Switch(
+                            key: const ValueKey<String>(
+                              'settings_video_auto_play_next_switch',
+                            ),
+                            value: _videoAutoPlayNext,
+                            onChanged: (v) =>
+                                _setVideoAutoPlayNext(session, v),
                           ),
                         ],
                       ),

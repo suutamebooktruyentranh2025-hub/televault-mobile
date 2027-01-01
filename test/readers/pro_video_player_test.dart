@@ -40,6 +40,7 @@ Widget buildOverlayHarness({
   ),
   Size size = const Size(640, 360),
   double textScale = 1.0,
+  VoidCallback? onSwipeDownExit,
 }) {
   final settings = AppSettingsProvider()..setLocale(AppLocale.vi);
   return ChangeNotifierProvider<AppSettingsProvider>.value(
@@ -81,6 +82,7 @@ Widget buildOverlayHarness({
                     onSelectAudioTrack: (_) {},
                     onSelectSubtitleTrack: (_) {},
                     onToggleOrientation: onRotate ?? () {},
+                    onSwipeDownExit: onSwipeDownExit,
                   );
                 },
               );
@@ -494,8 +496,9 @@ void main() {
   );
 
   testWidgets(
-    'consecutive double-taps accumulate on side indicator and volume drag uses side meter',
+    'double-tap seeks silently without popup and right-strip drag uses side meter',
     (tester) async {
+      final seeks = <Duration>[];
       final volumes = <double>[];
       await tester.pumpWidget(
         buildOverlayHarness(
@@ -504,32 +507,25 @@ void main() {
             doubleTapAction: VideoDoubleTapAction.seek,
           ),
           onPrefsChanged: (_) {},
-          onSeek: (_) {},
+          onSeek: seeks.add,
           onVolumeChange: volumes.add,
         ),
       );
       await tester.pump();
 
-      // Rapid double-tap right twice -> accumulates +20s in side indicator.
+      // Rapid double-tap right seeks without showing the popup HUD.
       await tester.tapAt(const Offset(520, 180));
       await tester.pump(const Duration(milliseconds: 50));
       await tester.tapAt(const Offset(520, 180));
       await tester.pump(const Duration(milliseconds: 100));
       expect(
         find.byKey(const ValueKey('video-pro-doubletap-hud')),
-        findsOneWidget,
+        findsNothing,
       );
-      expect(find.text('+10s'), findsOneWidget);
+      expect(seeks.length, 1);
 
-      await tester.tapAt(const Offset(520, 180));
-      await tester.pump(const Duration(milliseconds: 50));
-      await tester.tapAt(const Offset(520, 180));
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(find.text('+20s'), findsOneWidget);
-      await tester.pumpAndSettle();
-
-      // Vertical drag right shows edge-anchored side meter.
-      final volGesture = await tester.startGesture(const Offset(520, 220));
+      // Vertical drag on right 25% strip shows edge-anchored side meter.
+      final volGesture = await tester.startGesture(const Offset(540, 220));
       await volGesture.moveBy(const Offset(0, -30));
       await tester.pump();
       await volGesture.moveBy(const Offset(0, -60));
@@ -538,6 +534,35 @@ void main() {
       await volGesture.up();
       await tester.pumpAndSettle();
       expect(volumes, isNotEmpty);
+    },
+  );
+
+  testWidgets(
+    'center 50% vertical swipe still exits fullscreen when side brightness/volume are enabled',
+    (tester) async {
+      var exitCount = 0;
+      final volumes = <double>[];
+      await tester.pumpWidget(
+        buildOverlayHarness(
+          size: const Size(640, 360),
+          prefs: const VideoPlayerPreferences(
+            leftSwipeAction: VideoVerticalSwipeAction.brightness,
+            rightSwipeAction: VideoVerticalSwipeAction.volume,
+          ),
+          onPrefsChanged: (_) {},
+          onSeek: (_) {},
+          onVolumeChange: volumes.add,
+          onSwipeDownExit: () => exitCount++,
+        ),
+      );
+      await tester.pump();
+
+      // Center band (x=320 on width=640) must exit fullscreen instead of volume/brightness.
+      await tester.dragFrom(const Offset(320, 120), const Offset(0, 120));
+      await tester.pumpAndSettle();
+      expect(exitCount, 1);
+      expect(volumes, isEmpty);
+      expect(find.byKey(const ValueKey('video-pro-side-meter')), findsNothing);
     },
   );
 
@@ -609,6 +634,43 @@ void main() {
       await tester.pumpAndSettle();
       expect(speedPrefs.playbackSpeed, 1.0);
       expect(find.byKey(const ValueKey('video-pro-hold-pill')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'hold and swipe down locks 2x speed and second hold and swipe down restores normal speed',
+    (tester) async {
+      var speedPrefs = const VideoPlayerPreferences(
+        holdAction: VideoHoldGestureAction.speed2x,
+      );
+      await tester.pumpWidget(
+        buildOverlayHarness(
+          prefs: speedPrefs,
+          onPrefsChanged: (next) => speedPrefs = next,
+          onSeek: (_) {},
+          onVolumeChange: (_) {},
+        ),
+      );
+      await tester.pump();
+
+      // First hold + swipe down -> lock 2.0x after release.
+      final g1 = await tester.startGesture(const Offset(320, 120));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(speedPrefs.playbackSpeed, 2.0);
+      await g1.moveBy(const Offset(0, 80));
+      await tester.pump();
+      await g1.up();
+      await tester.pumpAndSettle();
+      expect(speedPrefs.playbackSpeed, 2.0);
+
+      // Second hold + swipe down -> restore 1.0x after release.
+      final g2 = await tester.startGesture(const Offset(320, 120));
+      await tester.pump(const Duration(milliseconds: 600));
+      await g2.moveBy(const Offset(0, 80));
+      await tester.pump();
+      await g2.up();
+      await tester.pumpAndSettle();
+      expect(speedPrefs.playbackSpeed, 1.0);
     },
   );
 }

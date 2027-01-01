@@ -24,6 +24,7 @@ import '../../utils/video_playback_resume.dart';
 import '../../utils/video_subtitle_discovery.dart';
 import '../../utils/video_subtitle_style.dart';
 import '../../widgets/readers/pro_video_controls_overlay.dart';
+import '../../widgets/readers/up_next_video_tile.dart';
 
 export '../../models/video_overlay_controller.dart'
     show StreamRecovery, VideoPresentationMode;
@@ -151,12 +152,19 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   int _resumeSeekAttempts = 0;
   int _snapBackRecoveries = 0;
   static const int _maxSnapBackRecoveries = 3;
+  int _midStreamRecoveries = 0;
+  static const int _maxMidStreamRecoveries = 3;
+  static const Duration _bufferingStallTimeout = Duration(seconds: 25);
+  Timer? _bufferingStallTimer;
+  DateTime? _lastMidStreamRecoveryAt;
+  DateTime? _manualSeekToStartGraceUntil;
   DateTime? _lastResumeSeekAt;
   DateTime? _resumeGuardUntil;
   Timer? _resumePlayFallbackTimer;
   VoidCallback? _controllerIdListener;
   bool _userHasSeeked = false;
   bool _isCompleted = false;
+  bool _autoAdvancedNext = false;
   int _lastKnownPositionMs = 0;
   int _lastKnownDurationMs = 0;
   bool _wasPlaying = false;
@@ -267,6 +275,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           _userHasSeeked = true;
           _resumeSettled = true;
           _isCompleted = false;
+          _midStreamRecoveries = 0;
+          if (positionMs < kVideoResumeSeekToleranceMs) {
+            _manualSeekToStartGraceUntil =
+                DateTime.now().add(const Duration(seconds: 2));
+          }
           _lastKnownPositionMs = positionMs;
           unawaited(player.seek(Duration(milliseconds: positionMs)));
           _syncBackgroundPlayback(force: true);
@@ -591,6 +604,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _resumeSettled = _targetResumeMs == 0;
       _resumeSeekAttempts = 0;
       _snapBackRecoveries = 0;
+      _autoAdvancedNext = false;
+      _midStreamRecoveries = 0;
+      _lastMidStreamRecoveryAt = null;
+      _manualSeekToStartGraceUntil = null;
       _lastResumeSeekAt = null;
       _resumeGuardUntil = null;
       _prefs = savedPrefs;
@@ -638,15 +655,38 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             }
             _wasPlaying = playing;
             unawaited(_setWakelock(playing));
+            _updateBufferingStallWatchdog(player);
             _syncBackgroundPlayback();
             _syncPlaybackState(player);
           }),
         )
         ..add(
           player.stream.completed.listen((completed) {
+            if (completed &&
+                widget.streaming &&
+                isPrematureStreamEnd(
+                  lastPositionMs: _lastKnownPositionMs,
+                  durationMs: _lastKnownDurationMs,
+                )) {
+              _isCompleted = false;
+              _recoverMidStreamAbort(player, _lastKnownPositionMs);
+              return;
+            }
             _isCompleted = completed;
             if (completed) {
               unawaited(_persistProgress(completedOverride: true));
+              if (!_autoAdvancedNext && widget.onSelectSiblingVideo != null) {
+                final nextVideo = resolveNextSiblingVideo(
+                  siblingVideos: widget.siblingVideos,
+                  currentMessageId: widget.entry.messageId,
+                  autoPlayNext: _prefs.autoPlayNext,
+                  loopVideo: _prefs.loopVideo,
+                );
+                if (nextVideo != null) {
+                  _autoAdvancedNext = true;
+                  widget.onSelectSiblingVideo!(nextVideo);
+                }
+              }
             }
           }),
         )
@@ -655,6 +695,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             if (!buffering) {
               _maybeApplyResumeSeek(player, posMs: _lastKnownPositionMs);
             }
+            _updateBufferingStallWatchdog(player);
             _syncPlaybackState(player);
           }),
         )
@@ -662,11 +703,37 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           player.stream.position.listen((position) {
             final posMs = position.inMilliseconds;
             final prevPosMs = _lastKnownPositionMs;
+            final now = DateTime.now();
+            final inManualStartGrace = _manualSeekToStartGraceUntil != null &&
+                now.isBefore(_manualSeekToStartGraceUntil!);
+            if (widget.streaming &&
+                _resumeSettled &&
+                !inManualStartGrace &&
+                isUnexpectedMidStreamLoopReset(
+                  streaming: widget.streaming,
+                  currentPositionMs: posMs,
+                  lastPositionMs: prevPosMs,
+                  durationMs: _lastKnownDurationMs,
+                  userHasSeeked: false,
+                )) {
+              _recoverMidStreamAbort(player, prevPosMs);
+              return;
+            }
+            if (_midStreamRecoveries > 0 &&
+                posMs > kVideoResumeSeekToleranceMs &&
+                _lastMidStreamRecoveryAt != null &&
+                now.difference(_lastMidStreamRecoveryAt!) >=
+                    const Duration(seconds: 12)) {
+              _midStreamRecoveries = 0;
+            }
             if (posMs > 0 || _userHasSeeked) {
               _lastKnownPositionMs = posMs;
             }
+            if (posMs > prevPosMs) {
+              _updateBufferingStallWatchdog(player);
+            }
             final withinGuard = _resumeGuardUntil != null &&
-                DateTime.now().isBefore(_resumeGuardUntil!);
+                now.isBefore(_resumeGuardUntil!);
             if (_resumeSeekStarted &&
                 !_userHasSeeked &&
                 _snapBackRecoveries < _maxSnapBackRecoveries &&
@@ -945,6 +1012,96 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     return uri;
   }
 
+  void _updateBufferingStallWatchdog(Player player) {
+    _bufferingStallTimer?.cancel();
+    _bufferingStallTimer = null;
+    if (!widget.streaming ||
+        !mounted ||
+        _player != player ||
+        _error != null ||
+        !player.state.playing ||
+        !player.state.buffering ||
+        _lastKnownDurationMs <= 0 ||
+        _lastKnownPositionMs <= kVideoResumeSeekToleranceMs) {
+      return;
+    }
+    _bufferingStallTimer = Timer(_bufferingStallTimeout, () {
+      if (!mounted || _player != player || _error != null) return;
+      if (!player.state.playing || !player.state.buffering) return;
+      _recoverMidStreamAbort(player, _lastKnownPositionMs, forceReopen: true);
+    });
+  }
+
+  void _recoverMidStreamAbort(
+    Player player,
+    int resumeAtMs, {
+    bool forceReopen = false,
+  }) {
+    if (resumeAtMs <= kVideoResumeSeekToleranceMs) return;
+    _bufferingStallTimer?.cancel();
+    _bufferingStallTimer = null;
+    unawaited(_persistProgress(positionOverrideMs: resumeAtMs));
+    final now = DateTime.now();
+    if (_lastMidStreamRecoveryAt != null &&
+        now.difference(_lastMidStreamRecoveryAt!) <
+            const Duration(milliseconds: 800)) {
+      return;
+    }
+    _lastMidStreamRecoveryAt = now;
+    if (_midStreamRecoveries < _maxMidStreamRecoveries) {
+      _midStreamRecoveries++;
+      final shouldReopen = forceReopen || _midStreamRecoveries >= 2;
+      _lastKnownPositionMs = resumeAtMs;
+      if (shouldReopen) {
+        debugPrint(
+          '[VideoStream] stalled/EOF $_progressKey (#$_midStreamRecoveries) '
+          '— reopening stream at ${resumeAtMs}ms',
+        );
+        _targetResumeMs = resumeAtMs;
+        _resumeSeekStarted = false;
+        _resumeSettled = false;
+        _resumeSeekAttempts = 0;
+        _snapBackRecoveries = 0;
+        _userHasSeeked = false;
+        _isCompleted = false;
+        unawaited(
+          player.open(Media(widget.mediaUri), play: true).then((_) {
+            if (!mounted || _player != player) return;
+            if (_lastKnownDurationMs > 0) {
+              unawaited(_startInitialResume(player));
+            }
+          }),
+        );
+      } else {
+        debugPrint(
+          '[VideoStream] premature EOF $_progressKey (#$_midStreamRecoveries) '
+          '— re-seeking to ${resumeAtMs}ms',
+        );
+        unawaited(
+          player
+              .seek(Duration(milliseconds: resumeAtMs))
+              .then((_) {
+            if (mounted && _player == player && !player.state.playing) {
+              return player.play();
+            }
+            return null;
+          }),
+        );
+      }
+      return;
+    }
+    debugPrint(
+      '[VideoStream] abort recovery exhausted $_progressKey at ${resumeAtMs}ms',
+    );
+    unawaited(player.pause());
+    if (mounted) {
+      final ts = formatVideoDuration(Duration(milliseconds: resumeAtMs));
+      setState(() {
+        _error = 'Stream interrupted at $ts';
+      });
+    }
+  }
+
   Future<void> _handleBack() async {
     await _persistProgress();
     if (!mounted) return;
@@ -1156,6 +1313,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _saveTimer?.cancel();
+    _bufferingStallTimer?.cancel();
+    _bufferingStallTimer = null;
     _resumePlayFallbackTimer?.cancel();
     if (_controllerIdListener != null) {
       _controller?.id.removeListener(_controllerIdListener!);
@@ -1227,6 +1386,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _userHasSeeked = true;
         _resumeSettled = true;
         _isCompleted = false;
+        _midStreamRecoveries = 0;
+        if (target.inMilliseconds < kVideoResumeSeekToleranceMs) {
+          _manualSeekToStartGraceUntil =
+              DateTime.now().add(const Duration(seconds: 2));
+        }
         _lastKnownPositionMs = target.inMilliseconds;
         unawaited(player.seek(target));
         unawaited(
@@ -1738,30 +1902,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                     final item = widget.siblingVideos[index];
                                     final isCurrent =
                                         item.messageId == widget.entry.messageId;
-                                    return ListTile(
-                                      dense: true,
-                                      selected: isCurrent,
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(10),
-                                      ),
-                                      leading: Icon(
-                                        isCurrent
-                                            ? Icons.play_circle_filled_rounded
-                                            : Icons.movie_outlined,
-                                        color: isCurrent
-                                            ? cs.primary
-                                            : cs.onSurfaceVariant,
-                                      ),
-                                      title: Text(
-                                        item.displayName,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontWeight: isCurrent
-                                              ? FontWeight.w700
-                                              : FontWeight.w500,
-                                        ),
-                                      ),
+                                    return UpNextVideoTile(
+                                      chatId: widget.chatId,
+                                      entry: item,
+                                      isCurrent: isCurrent,
+                                      thumbnailService: widget.thumbnailService ??
+                                          _resolveThumbService(),
                                       onTap: isCurrent
                                           ? null
                                           : () => widget.onSelectSiblingVideo

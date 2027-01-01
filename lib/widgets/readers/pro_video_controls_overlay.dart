@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import 'package:provider/provider.dart';
 
 import '../../models/video_player_preferences.dart';
 import '../../providers/app_settings_provider.dart';
+import '../../services/readers/device_media_controls_platform.dart';
 import '../../settings/app_settings.dart';
 import '../../utils/video_subtitle_style.dart';
 import '../app_ui_components.dart';
@@ -147,11 +149,16 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   static const Duration _hudHideDelay = Duration(milliseconds: 900);
   static const double _seekDeadzonePx = 12.0;
   static const double _presentationSwipeThresholdPx = 72.0;
+  static const double _holdSwipeDownThresholdPx = 56.0;
+  static const double _sideGestureFraction = 0.25;
 
   bool _controlsVisible = true;
   bool _locked = false;
   bool _sliderDidMove = false;
   double _brightness = 1.0;
+  double _deviceVolume = 0.5;
+  bool _systemBrightnessActive = false;
+  bool get _isMobilePlatform => Platform.isAndroid || Platform.isIOS;
 
   _DragMode _dragMode = _DragMode.none;
   double _dragStartValue = 0.0;
@@ -167,20 +174,19 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   double? _sideMeterProgress;
   int _sideMeterPercent = 0;
 
-  // Left/right double-tap accumulator HUD state.
-  bool? _doubleTapSideIsLeft;
-  int _doubleTapAccumulatedSeconds = 0;
-
   // Hold (long-press) gesture state.
   bool _holdActive = false;
   bool _pausedByHold = false;
   double? _speedBeforeHold;
+  Offset? _holdStartPos;
+  bool _speed2xLocked = false;
+  bool _holdSwipeToggledThisGesture = false;
+  double? _lockedRestoreSpeed;
   String? _holdPillText;
   IconData? _holdPillIcon;
 
   Timer? _hideControlsTimer;
   Timer? _hideSideMeterTimer;
-  Timer? _hideDoubleTapTimer;
   Timer? _hideHoldPillTimer;
   bool _sliderDragging = false;
   Offset? _doubleTapDownPos;
@@ -188,12 +194,34 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   @override
   void initState() {
     super.initState();
+    if (_isMobilePlatform) {
+      unawaited(
+        DeviceMediaControlsPlatform.getScreenBrightness().then((v) {
+          if (mounted && v != null && !_systemBrightnessActive) {
+            _brightness = v;
+          }
+        }),
+      );
+      unawaited(
+        DeviceMediaControlsPlatform.getSystemVolume().then((v) {
+          if (mounted && v != null) {
+            _deviceVolume = v;
+          }
+        }),
+      );
+    }
     _scheduleAutoHide();
   }
 
   @override
   void didUpdateWidget(covariant ProVideoControlsOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (_speed2xLocked &&
+        !_holdActive &&
+        (widget.state.speed - 2.0).abs() > 0.05) {
+      _speed2xLocked = false;
+      _lockedRestoreSpeed = null;
+    }
     if (oldWidget.state.playing != widget.state.playing) {
       if (widget.state.playing) {
         _scheduleAutoHide();
@@ -207,8 +235,10 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   void dispose() {
     _hideControlsTimer?.cancel();
     _hideSideMeterTimer?.cancel();
-    _hideDoubleTapTimer?.cancel();
     _hideHoldPillTimer?.cancel();
+    if (_systemBrightnessActive) {
+      unawaited(DeviceMediaControlsPlatform.resetScreenBrightness());
+    }
     if (_dragMode == _DragMode.presentationSwipe) {
       widget.onPresentationDragEnd?.call(0.0);
     }
@@ -252,29 +282,6 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     });
   }
 
-  void _showDoubleTapHud({
-    required bool isLeft,
-    required int stepSeconds,
-  }) {
-    _hideDoubleTapTimer?.cancel();
-    setState(() {
-      if (_doubleTapSideIsLeft == isLeft) {
-        _doubleTapAccumulatedSeconds += stepSeconds;
-      } else {
-        _doubleTapSideIsLeft = isLeft;
-        _doubleTapAccumulatedSeconds = stepSeconds;
-      }
-    });
-    _hideDoubleTapTimer = Timer(_hudHideDelay, () {
-      if (mounted) {
-        setState(() {
-          _doubleTapSideIsLeft = null;
-          _doubleTapAccumulatedSeconds = 0;
-        });
-      }
-    });
-  }
-
   void _toggleControls() {
     setState(() => _controlsVisible = !_controlsVisible);
     if (_controlsVisible) _scheduleAutoHide();
@@ -287,10 +294,6 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
             deltaSeconds * 1000)
         .clamp(0, durationMs);
     widget.onSeek(Duration(milliseconds: targetMs));
-    _showDoubleTapHud(
-      isLeft: deltaSeconds < 0,
-      stepSeconds: deltaSeconds.abs(),
-    );
     _scheduleAutoHide();
   }
 
@@ -375,6 +378,8 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     final settings = context.read<AppSettingsProvider>();
 
     _holdActive = true;
+    _holdStartPos = details.localPosition;
+    _holdSwipeToggledThisGesture = false;
     switch (action) {
       case VideoHoldGestureAction.togglePlayPause:
         final wasPlaying = widget.state.playing;
@@ -398,21 +403,68 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
           autoDismiss: false,
         );
       case VideoHoldGestureAction.speed2x:
-        _speedBeforeHold = widget.state.speed;
-        widget.onSpeedChange(2.0);
-        _showHoldPill(
-          icon: Icons.fast_forward_rounded,
-          text: settings.t('video_pro_hold_speed_2x'),
-          autoDismiss: false,
-        );
+        if (_speed2xLocked) {
+          _showHoldPill(
+            icon: Icons.lock_rounded,
+            text: settings.t('video_pro_hold_speed_2x_locked'),
+            autoDismiss: false,
+          );
+        } else {
+          _speedBeforeHold = widget.state.speed;
+          widget.onSpeedChange(2.0);
+          _showHoldPill(
+            icon: Icons.fast_forward_rounded,
+            text: settings.t('video_pro_hold_speed_2x'),
+            autoDismiss: false,
+          );
+        }
       case VideoHoldGestureAction.off:
         _holdActive = false;
+    }
+  }
+
+  void _handleLongPressMoveUpdate(LongPressMoveUpdateDetails details) {
+    if (!_holdActive ||
+        widget.preferences.holdAction != VideoHoldGestureAction.speed2x ||
+        _holdSwipeToggledThisGesture ||
+        _holdStartPos == null) {
+      return;
+    }
+    if (details.localPosition.dy - _holdStartPos!.dy <
+        _holdSwipeDownThresholdPx) {
+      return;
+    }
+    _holdSwipeToggledThisGesture = true;
+    final settings = context.read<AppSettingsProvider>();
+    if (!_speed2xLocked) {
+      _speed2xLocked = true;
+      _lockedRestoreSpeed =
+          (_speedBeforeHold != null && _speedBeforeHold! < 1.99)
+              ? _speedBeforeHold
+              : 1.0;
+      widget.onSpeedChange(2.0);
+      _showHoldPill(
+        icon: Icons.lock_rounded,
+        text: settings.t('video_pro_hold_speed_2x_locked'),
+        autoDismiss: true,
+      );
+    } else {
+      _speed2xLocked = false;
+      final restore = _lockedRestoreSpeed ?? 1.0;
+      _lockedRestoreSpeed = null;
+      widget.onSpeedChange(restore);
+      _showHoldPill(
+        icon: Icons.speed_rounded,
+        text: settings.t('video_pro_hold_speed_normal'),
+        autoDismiss: true,
+      );
     }
   }
 
   void _finishHoldIfActive() {
     if (!_holdActive) return;
     _holdActive = false;
+    _holdStartPos = null;
     final action = widget.preferences.holdAction;
     if (action == VideoHoldGestureAction.pauseWhileHolding) {
       if (_pausedByHold) {
@@ -421,12 +473,19 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
       }
       _clearHoldPill();
     } else if (action == VideoHoldGestureAction.speed2x) {
-      final restore = _speedBeforeHold;
-      _speedBeforeHold = null;
-      if (restore != null) {
-        widget.onSpeedChange(restore);
+      if (_speed2xLocked) {
+        if (!_holdSwipeToggledThisGesture) {
+          _clearHoldPill();
+        }
+      } else if (!_holdSwipeToggledThisGesture) {
+        final restore = _speedBeforeHold;
+        if (restore != null) {
+          widget.onSpeedChange(restore);
+        }
+        _clearHoldPill();
       }
-      _clearHoldPill();
+      _speedBeforeHold = null;
+      _holdSwipeToggledThisGesture = false;
     }
     _scheduleAutoHide();
   }
@@ -438,20 +497,54 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
       return;
     }
     final width = _overlaySize().width;
-    final isLeftHalf = width > 0 && details.localPosition.dx < width / 2;
-    final action = isLeftHalf
-        ? widget.preferences.effectiveLeftSwipeAction
-        : widget.preferences.effectiveRightSwipeAction;
+    final VideoVerticalSwipeAction action;
+    if (width > 0 && details.localPosition.dx < width * _sideGestureFraction) {
+      action = widget.preferences.effectiveLeftSwipeAction;
+    } else if (width > 0 &&
+        details.localPosition.dx > width * (1.0 - _sideGestureFraction)) {
+      action = widget.preferences.effectiveRightSwipeAction;
+    } else {
+      // Reserve center 50% band for swipe up/down presentation gestures.
+      action = VideoVerticalSwipeAction.off;
+    }
 
     switch (action) {
       case VideoVerticalSwipeAction.brightness:
         _dragMode = _DragMode.brightness;
         _dragStartValue = _brightness;
         _dragAccumulatedDy = 0.0;
+        if (_isMobilePlatform && !_systemBrightnessActive) {
+          unawaited(
+            DeviceMediaControlsPlatform.getScreenBrightness().then((v) {
+              if (mounted &&
+                  v != null &&
+                  _dragMode == _DragMode.brightness &&
+                  _dragAccumulatedDy.abs() < 4.0) {
+                _brightness = v;
+                _dragStartValue = v;
+              }
+            }),
+          );
+        }
       case VideoVerticalSwipeAction.volume:
         _dragMode = _DragMode.volume;
-        _dragStartValue = widget.state.volume.clamp(0.0, 100.0);
+        _dragStartValue = _isMobilePlatform
+            ? (_deviceVolume * 100.0).clamp(0.0, 100.0)
+            : widget.state.volume.clamp(0.0, 100.0);
         _dragAccumulatedDy = 0.0;
+        if (_isMobilePlatform) {
+          unawaited(
+            DeviceMediaControlsPlatform.getSystemVolume().then((v) {
+              if (mounted &&
+                  v != null &&
+                  _dragMode == _DragMode.volume &&
+                  _dragAccumulatedDy.abs() < 4.0) {
+                _deviceVolume = v;
+                _dragStartValue = v * 100.0;
+              }
+            }),
+          );
+        }
       case VideoVerticalSwipeAction.off:
         if (widget.onSwipeUpFullscreen != null ||
             widget.onSwipeDownExit != null ||
@@ -477,9 +570,14 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     final deltaFraction = _dragAccumulatedDy / (height * 0.6);
 
     if (_dragMode == _DragMode.brightness) {
-      final next = (_dragStartValue + deltaFraction).clamp(0.15, 1.0);
+      final minVal = _isMobilePlatform ? 0.01 : 0.15;
+      final next = (_dragStartValue + deltaFraction).clamp(minVal, 1.0);
       final percent = (next * 100).round();
       setState(() => _brightness = next);
+      if (_isMobilePlatform) {
+        _systemBrightnessActive = true;
+        unawaited(DeviceMediaControlsPlatform.setScreenBrightness(next));
+      }
       _showSideMeter(
         isLeft: true,
         icon: Icons.brightness_6_rounded,
@@ -488,7 +586,15 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
       );
     } else if (_dragMode == _DragMode.volume) {
       final next = (_dragStartValue + deltaFraction * 100).clamp(0.0, 100.0);
-      widget.onVolumeChange(next);
+      if (_isMobilePlatform) {
+        _deviceVolume = next / 100.0;
+        unawaited(DeviceMediaControlsPlatform.setSystemVolume(_deviceVolume));
+        if (widget.state.volume < 99.5) {
+          widget.onVolumeChange(100.0);
+        }
+      } else {
+        widget.onVolumeChange(next);
+      }
       final percent = next.round();
       _showSideMeter(
         isLeft: false,
@@ -632,6 +738,7 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
           onDoubleTapDown: (d) => _doubleTapDownPos = d.localPosition,
           onDoubleTap: _handleDoubleTap,
           onLongPressStart: _handleLongPressStart,
+          onLongPressMoveUpdate: _handleLongPressMoveUpdate,
           onLongPressEnd: (_) => _finishHoldIfActive(),
           onLongPressCancel: _finishHoldIfActive,
           onVerticalDragStart:
@@ -647,8 +754,8 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
           child: const SizedBox.expand(),
         ),
 
-        // In-player brightness dimming overlay
-        if (_brightness < 0.999)
+        // In-player brightness dimming overlay (fallback for desktop/tests)
+        if (!_systemBrightnessActive && _brightness < 0.999)
           IgnorePointer(
             child: ColoredBox(
               color: Colors.black.withValues(
@@ -1199,60 +1306,8 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
             ),
           ),
 
-        // Side-anchored double-tap seek indicator (never covers video center)
-        if (_doubleTapSideIsLeft != null && _doubleTapAccumulatedSeconds > 0)
-          IgnorePointer(
-            child: Align(
-              alignment: _doubleTapSideIsLeft!
-                  ? const Alignment(-0.62, 0)
-                  : const Alignment(0.62, 0),
-              child: Container(
-                key: const ValueKey('video-pro-doubletap-hud'),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.45),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (_doubleTapSideIsLeft!) ...[
-                      const Icon(
-                        Icons.fast_rewind_rounded,
-                        color: Colors.white,
-                        size: 18,
-                      ),
-                      const SizedBox(width: 4),
-                    ],
-                    Text(
-                      _doubleTapSideIsLeft!
-                          ? '-${_doubleTapAccumulatedSeconds}s'
-                          : '+${_doubleTapAccumulatedSeconds}s',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                    if (!_doubleTapSideIsLeft!) ...[
-                      const SizedBox(width: 4),
-                      const Icon(
-                        Icons.fast_forward_rounded,
-                        color: Colors.white,
-                        size: 18,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-          ),
-
-        // Horizontal swipe scrubbing updates the seek bar/timestamp silently
+        // Double-tap seek and horizontal swipe scrubbing run silently
+        // without showing a floating popup.
         // without displaying a floating popup.
       ],
     );
@@ -1650,6 +1705,45 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
               key: const ValueKey('video-pro-loop-switch'),
               value: _prefs.loopVideo,
               onChanged: (v) => _update(_prefs.copyWith(loopVideo: v)),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 8),
+      Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(AppUiTokens.cardRadius),
+          border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s['video_pro_auto_play_next']!,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    s['video_pro_auto_play_next_subtitle']!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Switch(
+              key: const ValueKey('video-pro-auto-play-next-switch'),
+              value: _prefs.autoPlayNext,
+              onChanged: (v) => _update(_prefs.copyWith(autoPlayNext: v)),
             ),
           ],
         ),

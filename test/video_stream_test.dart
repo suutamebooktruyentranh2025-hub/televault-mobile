@@ -14,6 +14,9 @@ class FakeTd implements TdSender {
   bool hidden = false;
   bool complete = false;
   bool stall = false;
+  bool stallUntilCancel = false;
+  bool stallUntilNetworkReset = false;
+  bool activeWhileStalled = false;
   int? overrideSize;
   int? overrideExpectedSize;
   final requests = <Map<String, dynamic>>[];
@@ -24,9 +27,17 @@ class FakeTd implements TdSender {
   @override
   Future<Map<String, dynamic>> send(Map<String, dynamic> request) async {
     requests.add(request);
+    final type = request['@type'];
+    if (type == 'setNetworkType') {
+      if (stallUntilNetworkReset) {
+        stallUntilNetworkReset = false;
+        stall = false;
+      }
+      return {'@type': 'ok'};
+    }
     final id = request['file_id'] as int;
     final offset = request['offset'] as int? ?? 0;
-    if (request['@type'] == 'readFilePart') {
+    if (type == 'readFilePart') {
       return {
         'data': base64Encode(
           files[id]!.readAsBytesSync().sublist(
@@ -36,18 +47,25 @@ class FakeTd implements TdSender {
         ),
       };
     }
-    if (request['@type'] == 'deleteFile') ready.remove(id);
-    if (request['@type'] == 'downloadFile' && !stall) {
+    if (type == 'cancelDownloadFile') {
+      if (stallUntilCancel) {
+        stallUntilCancel = false;
+        stall = false;
+      }
+    }
+    if (type == 'deleteFile') ready.remove(id);
+    if (type == 'downloadFile' && !stall && !stallUntilCancel && !stallUntilNetworkReset) {
       ready[id] = (offset, offset + (request['limit'] as int));
     }
     final span = ready[id];
-    if (request['@type'] == 'getFileDownloadedPrefixSize') {
+    if (type == 'getFileDownloadedPrefixSize') {
       return {
         'size': span != null && offset >= span.$1 && offset < span.$2
             ? span.$2 - offset
             : 0,
       };
     }
+    final isStalled = stall || stallUntilCancel || stallUntilNetworkReset;
     return {
       'size': overrideSize ?? files[id]!.lengthSync(),
       if (overrideExpectedSize != null) 'expected_size': overrideExpectedSize,
@@ -55,6 +73,7 @@ class FakeTd implements TdSender {
         'path': hidden ? '' : files[id]!.path,
         'can_be_downloaded': true,
         'is_downloading_completed': complete,
+        'is_downloading_active': isStalled && activeWhileStalled,
         'downloaded_size': span == null ? 0 : span.$2 - span.$1,
       },
     };
@@ -339,5 +358,52 @@ void main() {
     await expectLater(retrying.read(0, 2), throwsA(isA<TdException>()));
     expect(await retrying.read(0, 2), [0, 1]);
     expect(attempts, 2);
+  });
+
+  test('stall kick cancels stuck download and refreshes resolve before retry', () async {
+    var resolveCount = 0;
+    td.stallUntilCancel = true;
+    td.activeWhileStalled = true;
+    final video = TelegramVideoSource(
+      td: td,
+      resolve: (id) async {
+        resolveCount++;
+        return id;
+      },
+      size: 4,
+      parts: const [VaultFilePart(messageId: 1, offset: 0, size: 4)],
+      stallKickInterval: const Duration(milliseconds: 40),
+      stallTimeout: const Duration(milliseconds: 500),
+    );
+    addTearDown(video.dispose);
+
+    expect(await video.read(0, 2), [0, 1]);
+    expect(resolveCount, greaterThanOrEqualTo(2));
+    final types = td.requests.map((r) => r['@type']).toList();
+    final firstDownload = types.indexOf('downloadFile');
+    final cancelIdx = types.indexOf('cancelDownloadFile', firstDownload + 1);
+    final retryDownload = types.indexOf('downloadFile', cancelIdx + 1);
+    expect(firstDownload, greaterThanOrEqualTo(0));
+    expect(cancelIdx, greaterThan(firstDownload));
+    expect(retryDownload, greaterThan(cancelIdx));
+  });
+
+  test('persistent stall triggers setNetworkType reset and recovers', () async {
+    td.stallUntilNetworkReset = true;
+    td.activeWhileStalled = true;
+    final video = TelegramVideoSource(
+      td: td,
+      resolve: (id) async => id,
+      size: 4,
+      parts: const [VaultFilePart(messageId: 1, offset: 0, size: 4)],
+      stallKickInterval: const Duration(milliseconds: 40),
+      stallTimeout: const Duration(milliseconds: 800),
+    );
+    addTearDown(video.dispose);
+
+    expect(await video.read(0, 2), [0, 1]);
+    final resets = td.requests.where((r) => r['@type'] == 'setNetworkType');
+    expect(resets, isNotEmpty);
+    expect(resets.first['type'], {'@type': 'networkTypeOther'});
   });
 }

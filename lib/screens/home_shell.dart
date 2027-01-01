@@ -258,6 +258,19 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       unawaited(_tvencKeyService.onAppResumed());
       unawaited(context.read<AppUpdateProvider?>()?.maybeCheckUpdateAfterResume());
+      if (mounted) {
+        final session = context.read<SessionProvider?>();
+        if (session != null && session.hasBoot) {
+          unawaited(
+            session.boot.td
+                .send({
+                  '@type': 'setNetworkType',
+                  'type': {'@type': 'networkTypeOther'},
+                })
+                .then<void>((_) {}, onError: (_) {}),
+          );
+        }
+      }
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
@@ -1673,6 +1686,22 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
+  void _openTransfersTab() {
+    FocusManager.instance.primaryFocus?.unfocus();
+    _driveUi.clearSearch();
+    _driveUi.clearSelection();
+    _driveUi.setSection(DriveSection.transfers);
+  }
+
+  void _startStreamDownloadInTransfersTab(
+    VaultEntry entry,
+    VaultService vault,
+  ) {
+    final (_, done) = vault.enqueueDownload(entry);
+    unawaited(done.then<void>((_) {}, onError: (_) {}));
+    _openTransfersTab();
+  }
+
   VoidCallback? _closeStream;
   bool _openingStream = false;
 
@@ -1747,10 +1776,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       final used = native > indexed ? native : indexed;
       if (closed || !mounted) return null;
       final parts = entry.parts;
+      final minStreamWindow =
+          limit < 8 * 1024 * 1024 ? limit : 8 * 1024 * 1024;
+      final streamBudget =
+          (limit - used).clamp(minStreamWindow, 64 * 1024 * 1024);
       source = TelegramVideoSource(
         td: vault.td,
         size: entry.size,
-        cacheBudget: (limit - used).clamp(0, 64 * 1024 * 1024),
+        cacheBudget: streamBudget,
         parts: parts != null && parts.isNotEmpty ? parts : [
           VaultFilePart(messageId: entry.messageId, offset: 0, size: entry.size),
         ],
@@ -1837,10 +1870,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               activeSource.dispose(),
             ]);
           },
-          onStreamRecovery: (action) async {
-            await _videoOverlay.close();
-            if (!mounted) return;
-            if (action == StreamRecovery.retry) {
+          onStreamRecovery: (action) => handleStreamRecoveryAction(
+            action: action,
+            closeOverlay: _videoOverlay.close,
+            onRetry: () async {
+              if (!mounted) return;
               unawaited(
                 _previewFileFrom(
                   entry,
@@ -1849,11 +1883,17 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                   chatId: vault.chatId,
                 ),
               );
-            } else if (action == StreamRecovery.download) {
-              final (task, done) = vault.enqueueDownload(entry);
-              unawaited(_showDownloadProgress(task, done));
-            }
-          },
+            },
+            onEnqueueDownload: () async {
+              if (!mounted) return;
+              final (_, done) = vault.enqueueDownload(entry);
+              unawaited(done.then<void>((_) {}, onError: (_) {}));
+            },
+            onOpenTransfers: () {
+              if (!mounted) return;
+              _openTransfersTab();
+            },
+          ),
         ),
         initialMode: VideoPresentationMode.expanded,
       );
@@ -1952,14 +1992,22 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       if (e.size > 0 && (e.isEncrypted || isStreamableVideo(e.name))) {
         if (_openingStream) return;
         _openingStream = true;
+        StreamRecovery? selectedAction;
         try {
           while (mounted) {
             final action = await _streamVideo(e, vault, entryDb, session.accountDb);
             if (action == null || !mounted) return;
-            if (action == StreamRecovery.download) break;
+            if (action == StreamRecovery.download) {
+              selectedAction = action;
+              break;
+            }
           }
         } finally {
           _openingStream = false;
+        }
+        if (selectedAction == StreamRecovery.download && mounted) {
+          _startStreamDownloadInTransfersTab(e, vault);
+          return;
         }
       }
       if (!mounted) return;
@@ -2461,11 +2509,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                                   builder: (ctx, snap) {
                                     final progress = snap.data;
                                     final running = progress?.running == true;
-                                    void openTransfers() {
-                                      _driveUi.clearSearch();
-                                      _driveUi.clearSelection();
-                                      _driveUi.setSection(DriveSection.transfers);
-                                    }
+                                    final openTransfers = _openTransfersTab;
 
                                     final hideTopBarForMobileSelection = compact &&
                                         ui.section == DriveSection.vault &&
