@@ -177,6 +177,50 @@ flutter build windows --release
 flutter build linux --release
 ```
 
+#### Android Release Signing (Required for In-Place Updates)
+
+Android only allows **in-place updates** when the new APK is signed with the **same signing certificate (keystore)** as the installed app. If CI builds fall back to an ephemeral debug keystore, users hit `INSTALL_FAILED_UPDATE_INCOMPATIBLE` and are forced to uninstall and reinstall.
+
+Accordingly, `.github/workflows/build-release.yml` **requires release signing secrets for all `v*` tag builds** and validates the decoded keystore with `keytool -list` before Gradle runs (non-tag manual `workflow_dispatch` runs still allow debug signing fallback for testing).
+
+1. **Generate a persistent keystore** (keep the `.jks` file backed up safely and **never** commit it):
+
+```bash
+keytool -genkey -v -keystore ~/televault-release.jks \
+  -keyalg RSA -keysize 2048 -validity 10000 \
+  -alias televault
+```
+
+2. **Encode it as base64** for GitHub Actions:
+
+```bash
+# macOS
+base64 -i ~/televault-release.jks | pbcopy
+
+# Linux
+base64 -w 0 ~/televault-release.jks
+```
+
+3. **Add GitHub Secrets** under `Settings → Secrets and variables → Actions`:
+
+| Secret | Value |
+| :--- | :--- |
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded contents of the `.jks` file |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
+| `ANDROID_KEY_ALIAS` | Key alias (e.g. `televault`) |
+| `ANDROID_KEY_PASSWORD` | Key password *(optional; defaults to `ANDROID_KEYSTORE_PASSWORD`)* |
+
+4. **Local release signing** (optional): create `android/key.properties` (already listed in `.gitignore`):
+
+```properties
+storeFile=/path/to/televault-release.jks
+storePassword=YOUR_STORE_PASSWORD
+keyAlias=televault
+keyPassword=YOUR_KEY_PASSWORD
+```
+
+> **Note:** Migrating once from an older debug-signed APK to the first release-signed APK requires a single uninstall and reinstall. Every subsequent release updates in-place without losing app data.
+
 ### Regenerating App Icons
 
 ```bash

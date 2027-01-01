@@ -177,6 +177,50 @@ flutter build windows --release
 flutter build linux --release
 ```
 
+#### Ký Bản Phát Hành Android (Bắt buộc để cập nhật đè không mất dữ liệu)
+
+Android chỉ cho phép **cập nhật đè (in-place update)** khi APK mới được ký bằng **cùng một chứng chỉ (keystore)** với bản đang cài trên máy. Nếu dùng `debug keystore` ngẫu nhiên trên CI, người dùng sẽ gặp lỗi `INSTALL_FAILED_UPDATE_INCOMPATIBLE` và buộc phải gỡ app cài lại.
+
+Vì vậy workflow `.github/workflows/build-release.yml` **bắt buộc phải có release keystore khi build tag `v*`** và sẽ tự kiểm tra tính hợp lệ của keystore bằng `keytool -list` trước khi build (các lần chạy thử thủ công `workflow_dispatch` không gắn tag vẫn cho phép fallback về debug key).
+
+1. **Tạo keystore cố định** (giữ file `.jks` an toàn, **không** commit vào Git):
+
+```bash
+keytool -genkey -v -keystore ~/televault-release.jks \
+  -keyalg RSA -keysize 2048 -validity 10000 \
+  -alias televault
+```
+
+2. **Encode base64** để cấu hình GitHub Actions:
+
+```bash
+# macOS
+base64 -i ~/televault-release.jks | pbcopy
+
+# Linux
+base64 -w 0 ~/televault-release.jks
+```
+
+3. **Thêm GitHub Secrets** tại `Settings → Secrets and variables → Actions`:
+
+| Secret | Giá trị |
+| :--- | :--- |
+| `ANDROID_KEYSTORE_BASE64` | Chuỗi base64 của file `.jks` |
+| `ANDROID_KEYSTORE_PASSWORD` | Mật khẩu keystore |
+| `ANDROID_KEY_ALIAS` | Alias của key (ví dụ: `televault`) |
+| `ANDROID_KEY_PASSWORD` | Mật khẩu key *(tùy chọn; mặc định dùng giống `ANDROID_KEYSTORE_PASSWORD`)* |
+
+4. **Ký release khi build local** (tùy chọn): tạo file `android/key.properties` (đã có trong `.gitignore`):
+
+```properties
+storeFile=/duong/dan/den/televault-release.jks
+storePassword=YOUR_STORE_PASSWORD
+keyAlias=televault
+keyPassword=YOUR_KEY_PASSWORD
+```
+
+> **Lưu ý:** Khi chuyển lần đầu từ bản cũ ký bằng debug key sang bản ký bằng release keystore cố định, bạn cần gỡ app cũ và cài lại **một lần duy nhất**. Từ các bản phát hành tiếp theo trở đi, Android sẽ cập nhật đè trực tiếp mà không mất dữ liệu.
+
 ### Tạo Lại Icon Đa Nền Tảng
 
 ```bash
