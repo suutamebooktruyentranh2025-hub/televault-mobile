@@ -473,17 +473,25 @@ void main() {
       expect(seeks, isEmpty);
       expect(find.byKey(const ValueKey('video-pro-scrub-bar')), findsNothing);
 
-      // Real horizontal drag shows bottom scrub strip while held and commits seek on release.
+      // Real horizontal drag shows compact time/delta pill without a bottom progress strip and commits seek on release.
       final gesture = await tester.startGesture(const Offset(260, 120));
       await gesture.moveBy(const Offset(30, 0));
       await tester.pump();
       await gesture.moveBy(const Offset(90, 0));
       await tester.pump();
-      expect(find.byKey(const ValueKey('video-pro-scrub-bar')), findsOneWidget);
+      final scrubFinder = find.byKey(const ValueKey('video-pro-scrub-bar'));
+      expect(scrubFinder, findsOneWidget);
+      expect(
+        find.descendant(
+          of: scrubFinder,
+          matching: find.byType(LinearProgressIndicator),
+        ),
+        findsNothing,
+      );
       await gesture.up();
       await tester.pumpAndSettle();
       expect(seeks, isNotEmpty);
-      expect(find.byKey(const ValueKey('video-pro-scrub-bar')), findsNothing);
+      expect(scrubFinder, findsNothing);
     },
   );
 

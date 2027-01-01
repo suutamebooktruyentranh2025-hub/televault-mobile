@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -51,6 +52,26 @@ class ProVideoPlaybackState {
   final String? loadingSubtitleId;
 }
 
+/// Returns true when [localPosition] lies inside the top or bottom OS system
+/// gesture exclusion strip (notification shade pull or swipe-to-Home edge).
+bool isInVideoSystemEdgeZone({
+  required Offset localPosition,
+  required Size overlaySize,
+  required EdgeInsets systemGestureInsets,
+  double minBottomPx = 28.0,
+  double minTopPx = 24.0,
+}) {
+  if (overlaySize.height <= 0) return false;
+  var topGuard = math.max(minTopPx, systemGestureInsets.top);
+  var bottomGuard = math.max(minBottomPx, systemGestureInsets.bottom);
+  if (topGuard + bottomGuard >= overlaySize.height * 0.5) {
+    topGuard = overlaySize.height * 0.2;
+    bottomGuard = overlaySize.height * 0.2;
+  }
+  return localPosition.dy < topGuard ||
+      localPosition.dy > overlaySize.height - bottomGuard;
+}
+
 /// Formats a [Duration] as `mm:ss` or `hh:mm:ss`.
 String formatVideoDuration(Duration duration) {
   final totalSeconds = duration.inSeconds.clamp(0, 359999);
@@ -88,10 +109,14 @@ class ProVideoControlsOverlay extends StatefulWidget {
     required this.onSelectSubtitleTrack,
     required this.onToggleOrientation,
     this.isEncrypted = false,
+    this.isFullscreen = true,
+    this.onSwipeUpFullscreen,
+    this.onSwipeDownExit,
   });
 
   final String title;
   final bool isEncrypted;
+  final bool isFullscreen;
   final ProVideoPlaybackState state;
   final VideoPlayerPreferences preferences;
   final VoidCallback onBack;
@@ -103,21 +128,25 @@ class ProVideoControlsOverlay extends StatefulWidget {
   final ValueChanged<String> onSelectAudioTrack;
   final ValueChanged<String?> onSelectSubtitleTrack;
   final VoidCallback onToggleOrientation;
+  final VoidCallback? onSwipeUpFullscreen;
+  final VoidCallback? onSwipeDownExit;
 
   @override
   State<ProVideoControlsOverlay> createState() =>
       _ProVideoControlsOverlayState();
 }
 
-enum _DragMode { none, brightness, volume, seek }
+enum _DragMode { none, brightness, volume, seek, presentationSwipe }
 
 class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   static const Duration _autoHideDelay = Duration(milliseconds: 3500);
   static const Duration _hudHideDelay = Duration(milliseconds: 900);
   static const double _seekDeadzonePx = 12.0;
+  static const double _presentationSwipeThresholdPx = 72.0;
 
   bool _controlsVisible = true;
   bool _locked = false;
+  bool _sliderDidMove = false;
   double _brightness = 1.0;
 
   _DragMode _dragMode = _DragMode.none;
@@ -264,8 +293,18 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     return (box != null && box.hasSize) ? box.size : Size.zero;
   }
 
+  bool _isInSystemEdgeZone(Offset localPosition) {
+    return isInVideoSystemEdgeZone(
+      localPosition: localPosition,
+      overlaySize: _overlaySize(),
+      systemGestureInsets: MediaQuery.systemGestureInsetsOf(context),
+    );
+  }
+
   void _handleDoubleTap() {
     if (_locked) return;
+    final tapPos = _doubleTapDownPos;
+    if (tapPos != null && _isInSystemEdgeZone(tapPos)) return;
     switch (widget.preferences.effectiveDoubleTapAction) {
       case VideoDoubleTapAction.off:
         return;
@@ -323,6 +362,7 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
 
   void _handleLongPressStart(LongPressStartDetails details) {
     if (_locked || _dragMode != _DragMode.none) return;
+    if (_isInSystemEdgeZone(details.localPosition)) return;
     final action = widget.preferences.holdAction;
     if (action == VideoHoldGestureAction.off) return;
     final settings = context.read<AppSettingsProvider>();
@@ -386,6 +426,10 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
 
   void _handleVerticalDragStart(DragStartDetails details) {
     if (_locked) return;
+    if (_isInSystemEdgeZone(details.localPosition)) {
+      _dragMode = _DragMode.none;
+      return;
+    }
     final width = _overlaySize().width;
     final isLeftHalf = width > 0 && details.localPosition.dx < width / 2;
     final action = isLeftHalf
@@ -402,12 +446,22 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
         _dragStartValue = widget.state.volume.clamp(0.0, 100.0);
         _dragAccumulatedDy = 0.0;
       case VideoVerticalSwipeAction.off:
-        _dragMode = _DragMode.none;
+        if (widget.onSwipeUpFullscreen != null ||
+            widget.onSwipeDownExit != null) {
+          _dragMode = _DragMode.presentationSwipe;
+          _dragAccumulatedDy = 0.0;
+        } else {
+          _dragMode = _DragMode.none;
+        }
     }
   }
 
   void _handleVerticalDragUpdate(DragUpdateDetails details) {
     if (_locked || _dragMode == _DragMode.none) return;
+    if (_dragMode == _DragMode.presentationSwipe) {
+      _dragAccumulatedDy += details.delta.dy;
+      return;
+    }
     final height = _overlaySize().height.clamp(180.0, 1000.0);
     _dragAccumulatedDy -= details.delta.dy;
     final deltaFraction = _dragAccumulatedDy / (height * 0.6);
@@ -439,6 +493,10 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
 
   void _handleHorizontalDragStart(DragStartDetails details) {
     if (_locked || !widget.preferences.seekGesture) return;
+    if (_isInSystemEdgeZone(details.localPosition)) {
+      _dragMode = _DragMode.none;
+      return;
+    }
     if (widget.state.duration <= Duration.zero) return;
     _dragMode = _DragMode.seek;
     _dragStartPosition = widget.state.position;
@@ -476,12 +534,21 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
         _scrubActivated &&
         _scrubPreviewPosition != null) {
       widget.onSeek(_scrubPreviewPosition!);
+    } else if (_dragMode == _DragMode.presentationSwipe) {
+      if (_dragAccumulatedDy <= -_presentationSwipeThresholdPx &&
+          widget.onSwipeUpFullscreen != null) {
+        widget.onSwipeUpFullscreen!();
+      } else if (_dragAccumulatedDy >= _presentationSwipeThresholdPx &&
+          widget.onSwipeDownExit != null) {
+        widget.onSwipeDownExit!();
+      }
     }
     setState(() {
       _dragMode = _DragMode.none;
       _scrubPreviewPosition = null;
       _scrubActivated = false;
       _scrubDeltaSeconds = 0;
+      _dragAccumulatedDy = 0.0;
     });
     _scheduleAutoHide();
   }
@@ -814,118 +881,181 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
             ),
           ),
 
-          // Bottom gradient bar
+          // Bottom gradient bar (YouTube-style 2-row layout keeping the seek bar
+          // safely above the OS bottom swipe-to-Home gesture edge).
           Positioned(
             bottom: 0,
             left: 0,
             right: 0,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.bottomCenter,
-                  end: Alignment.topCenter,
-                  colors: [
-                    Colors.black.withValues(alpha: 0.82),
-                    Colors.transparent,
-                  ],
-                ),
-              ),
-              child: SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 18, 8, 8),
-                  child: Row(
-                    children: [
-                      Text(
-                        formatVideoDuration(displayPos),
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                          fontFeatures: [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                      Expanded(
-                        child: SliderTheme(
-                          data: SliderTheme.of(context).copyWith(
-                            trackHeight: 3,
-                            thumbShape: const RoundSliderThumbShape(
-                              enabledThumbRadius: 6,
-                            ),
-                            overlayShape: const RoundSliderOverlayShape(
-                              overlayRadius: 14,
-                            ),
-                            activeTrackColor:
-                                Theme.of(context).colorScheme.primary,
-                            inactiveTrackColor:
-                                Colors.white.withValues(alpha: 0.25),
-                            thumbColor: Colors.white,
-                          ),
-                          child: Slider(
-                            value: sliderVal,
-                            min: 0,
-                            max: sliderMax,
-                            onChangeStart: (_) {
-                              _sliderDragging = true;
-                              _hideControlsTimer?.cancel();
-                            },
-                            onChanged: (v) {
-                              setState(() {
-                                _scrubPreviewPosition = Duration(
-                                  milliseconds: v.round(),
-                                );
-                              });
-                            },
-                            onChangeEnd: (v) {
-                              _sliderDragging = false;
-                              setState(() => _scrubPreviewPosition = null);
-                              widget.onSeek(Duration(milliseconds: v.round()));
-                              _scheduleAutoHide();
-                            },
-                          ),
-                        ),
-                      ),
-                      Text(
-                        formatVideoDuration(state.duration),
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 12,
-                          fontFeatures: [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                      IconButton(
-                        key: const ValueKey('video-pro-lock-btn'),
-                        tooltip: s['video_pro_lock_tooltip'],
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(
-                          Icons.lock_outline_rounded,
-                          color: Colors.white,
-                          size: 20,
-                        ),
-                        onPressed: () {
-                          setState(() {
-                            _locked = true;
-                            _controlsVisible = true;
-                          });
-                          _scheduleAutoHide();
-                        },
-                      ),
-                      IconButton(
-                        tooltip: s['video_pro_rotate_tooltip'],
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(
-                          Icons.screen_rotation_rounded,
-                          color: Colors.white,
-                          size: 20,
-                        ),
-                        onPressed: () {
-                          widget.onToggleOrientation();
-                          _scheduleAutoHide();
-                        },
-                      ),
-                    ],
+            child: Builder(
+              builder: (context) {
+                final mq = MediaQuery.of(context);
+                final bottomInset = math.max(
+                  mq.padding.bottom,
+                  mq.systemGestureInsets.bottom,
+                );
+                final bottomPad = math.max(bottomInset, 20.0);
+                final bufferedVal = state.buffered.inMilliseconds
+                    .clamp(0, durationMs > 0 ? durationMs : 1)
+                    .toDouble();
+                return DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.bottomCenter,
+                      end: Alignment.topCenter,
+                      colors: [
+                        Colors.black.withValues(alpha: 0.85),
+                        Colors.transparent,
+                      ],
+                    ),
                   ),
-                ),
-              ),
+                  child: SafeArea(
+                    top: false,
+                    bottom: false,
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(12, 14, 8, bottomPad),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          SizedBox(
+                            height: 28,
+                            child: SliderTheme(
+                              data: SliderTheme.of(context).copyWith(
+                                trackHeight: 3,
+                                thumbShape: const RoundSliderThumbShape(
+                                  enabledThumbRadius: 6,
+                                ),
+                                overlayShape: const RoundSliderOverlayShape(
+                                  overlayRadius: 14,
+                                ),
+                                activeTrackColor:
+                                    Theme.of(context).colorScheme.primary,
+                                secondaryActiveTrackColor:
+                                    Colors.white.withValues(alpha: 0.45),
+                                inactiveTrackColor:
+                                    Colors.white.withValues(alpha: 0.25),
+                                thumbColor: Colors.white,
+                              ),
+                              child: Slider(
+                                key: const ValueKey('video-pro-seek-slider'),
+                                value: sliderVal,
+                                secondaryTrackValue:
+                                    durationMs > 0 ? bufferedVal : null,
+                                min: 0,
+                                max: sliderMax,
+                                allowedInteraction: SliderInteraction.slideOnly,
+                                onChangeStart: (_) {
+                                  _sliderDragging = true;
+                                  _sliderDidMove = false;
+                                  _hideControlsTimer?.cancel();
+                                },
+                                onChanged: (v) {
+                                  if ((v - sliderVal).abs() >= 1.0) {
+                                    _sliderDidMove = true;
+                                  }
+                                  setState(() {
+                                    _scrubPreviewPosition = Duration(
+                                      milliseconds: v.round(),
+                                    );
+                                  });
+                                },
+                                onChangeEnd: (v) {
+                                  final shouldSeek = _sliderDidMove;
+                                  _sliderDragging = false;
+                                  _sliderDidMove = false;
+                                  setState(() => _scrubPreviewPosition = null);
+                                  if (shouldSeek) {
+                                    widget.onSeek(
+                                      Duration(milliseconds: v.round()),
+                                    );
+                                  }
+                                  _scheduleAutoHide();
+                                },
+                              ),
+                            ),
+                          ),
+                          Row(
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.only(left: 4),
+                                child: Text.rich(
+                                  TextSpan(
+                                    children: [
+                                      TextSpan(
+                                        text: formatVideoDuration(displayPos),
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 12,
+                                          fontFeatures: [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                        ),
+                                      ),
+                                      TextSpan(
+                                        text:
+                                            ' / ${formatVideoDuration(state.duration)}',
+                                        style: const TextStyle(
+                                          color: Colors.white70,
+                                          fontSize: 12,
+                                          fontFeatures: [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              const Spacer(),
+                              IconButton(
+                                key: const ValueKey('video-pro-lock-btn'),
+                                tooltip: s['video_pro_lock_tooltip'],
+                                visualDensity: VisualDensity.compact,
+                                icon: const Icon(
+                                  Icons.lock_outline_rounded,
+                                  color: Colors.white,
+                                  size: 20,
+                                ),
+                                onPressed: () {
+                                  setState(() {
+                                    _locked = true;
+                                    _controlsVisible = true;
+                                  });
+                                  _scheduleAutoHide();
+                                },
+                              ),
+                              IconButton(
+                                tooltip: (widget.onSwipeUpFullscreen != null ||
+                                        widget.onSwipeDownExit != null)
+                                    ? (widget.isFullscreen
+                                        ? s['video_pro_exit_fullscreen_tooltip']
+                                        : s['video_pro_fullscreen_tooltip'])
+                                    : s['video_pro_rotate_tooltip'],
+                                visualDensity: VisualDensity.compact,
+                                icon: Icon(
+                                  (widget.onSwipeUpFullscreen != null ||
+                                          widget.onSwipeDownExit != null)
+                                      ? (widget.isFullscreen
+                                          ? Icons.fullscreen_exit_rounded
+                                          : Icons.fullscreen_rounded)
+                                      : Icons.screen_rotation_rounded,
+                                  color: Colors.white,
+                                  size: 20,
+                                ),
+                                onPressed: () {
+                                  widget.onToggleOrientation();
+                                  _scheduleAutoHide();
+                                },
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
             ),
           ),
         ],
@@ -1096,91 +1226,59 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
             ),
           ),
 
-        // Sleek bottom-edge timeline strip for horizontal swipe scrubbing
+        // Compact floating time/delta pill for horizontal swipe scrubbing (no bottom bar)
         if (_dragMode == _DragMode.seek &&
             _scrubActivated &&
             _scrubPreviewPosition != null)
           Positioned(
+            top: 14,
             left: 0,
             right: 0,
-            bottom: 0,
             child: IgnorePointer(
-              child: DecoratedBox(
-                key: const ValueKey('video-pro-scrub-bar'),
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.bottomCenter,
-                    end: Alignment.topCenter,
-                    colors: [
-                      Colors.black.withValues(alpha: 0.72),
-                      Colors.transparent,
-                    ],
-                  ),
-                ),
-                child: SafeArea(
-                  top: false,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 20, 16, 12),
-                    child: Column(
+              child: SafeArea(
+                bottom: false,
+                child: Center(
+                  child: Container(
+                    key: const ValueKey('video-pro-scrub-bar'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.65),
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                formatVideoDuration(_scrubPreviewPosition!),
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                  fontFeatures: [FontFeature.tabularFigures()],
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                _scrubDeltaSeconds >= 0
-                                    ? '+${_scrubDeltaSeconds}s'
-                                    : '${_scrubDeltaSeconds}s',
-                                style: TextStyle(
-                                  color: Theme.of(context).colorScheme.primary,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  fontFeatures: [FontFeature.tabularFigures()],
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                '/ ${formatVideoDuration(state.duration)}',
-                                style: const TextStyle(
-                                  color: Colors.white70,
-                                  fontSize: 12,
-                                  fontFeatures: [FontFeature.tabularFigures()],
-                                ),
-                              ),
-                            ],
+                        Text(
+                          formatVideoDuration(_scrubPreviewPosition!),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: [FontFeature.tabularFigures()],
                           ),
                         ),
-                        const SizedBox(height: 8),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(999),
-                          child: LinearProgressIndicator(
-                            value: durationMs > 0
-                                ? (_scrubPreviewPosition!.inMilliseconds /
-                                        durationMs)
-                                    .clamp(0.0, 1.0)
-                                : 0.0,
-                            minHeight: 4,
-                            backgroundColor:
-                                Colors.white.withValues(alpha: 0.25),
+                        const SizedBox(width: 6),
+                        Text(
+                          _scrubDeltaSeconds >= 0
+                              ? '+${_scrubDeltaSeconds}s'
+                              : '${_scrubDeltaSeconds}s',
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.primary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '/ ${formatVideoDuration(state.duration)}',
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12,
+                            fontFeatures: [FontFeature.tabularFigures()],
                           ),
                         ),
                       ],

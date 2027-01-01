@@ -12,6 +12,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../models/reading_progress.dart';
 import '../../models/vault_entry.dart';
+import '../../models/video_overlay_controller.dart';
 import '../../models/video_player_preferences.dart';
 import '../../providers/app_settings_provider.dart';
 import '../../services/index_db.dart';
@@ -22,7 +23,8 @@ import '../../utils/video_subtitle_discovery.dart';
 import '../../utils/video_subtitle_style.dart';
 import '../../widgets/readers/pro_video_controls_overlay.dart';
 
-enum StreamRecovery { retry, download }
+export '../../models/video_overlay_controller.dart'
+    show StreamRecovery, VideoPresentationMode;
 
 /// Resumable in-app pro cinema video player wrapping `media_kit`.
 ///
@@ -41,6 +43,15 @@ class VideoPlayerScreen extends StatefulWidget {
   final Future<String?> Function(ExternalSubtitleCandidate candidate)?
       onLoadExternalSubtitle;
   final Future<void> Function()? onDisposeAsync;
+  final VideoPresentationMode presentationMode;
+  final VoidCallback? onMinimize;
+  final VoidCallback? onExpand;
+  final VoidCallback? onEnterFullscreen;
+  final VoidCallback? onExitFullscreen;
+  final VoidCallback? onClose;
+  final List<VaultEntry> siblingVideos;
+  final ValueChanged<VaultEntry>? onSelectSiblingVideo;
+  final ValueChanged<StreamRecovery>? onStreamRecovery;
 
   const VideoPlayerScreen({
     super.key,
@@ -55,6 +66,15 @@ class VideoPlayerScreen extends StatefulWidget {
     this.externalSubtitles = const <ExternalSubtitleCandidate>[],
     this.onLoadExternalSubtitle,
     this.onDisposeAsync,
+    this.presentationMode = VideoPresentationMode.fullscreen,
+    this.onMinimize,
+    this.onExpand,
+    this.onEnterFullscreen,
+    this.onExitFullscreen,
+    this.onClose,
+    this.siblingVideos = const <VaultEntry>[],
+    this.onSelectSiblingVideo,
+    this.onStreamRecovery,
   });
 
   @override
@@ -105,16 +125,44 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   bool get _isMobilePlatform => Platform.isAndroid || Platform.isIOS;
 
+  double _miniDragDy = 0.0;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (_isMobilePlatform) {
+    _applySystemUiForMode(widget.presentationMode);
+    _initPlayer();
+  }
+
+  @override
+  void didUpdateWidget(covariant VideoPlayerScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.presentationMode != widget.presentationMode) {
+      _applySystemUiForMode(widget.presentationMode);
+    }
+  }
+
+  void _applySystemUiForMode(VideoPresentationMode mode) {
+    if (!_isMobilePlatform) return;
+    if (mode == VideoPresentationMode.fullscreen) {
+      _isLandscapeLocked = true;
       unawaited(
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
       );
+      if (widget.onEnterFullscreen != null || widget.onExitFullscreen != null) {
+        unawaited(
+          SystemChrome.setPreferredOrientations(const [
+            DeviceOrientation.landscapeLeft,
+            DeviceOrientation.landscapeRight,
+          ]),
+        );
+      }
+    } else {
+      _isLandscapeLocked = false;
+      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+      unawaited(SystemChrome.setPreferredOrientations(const []));
     }
-    _initPlayer();
   }
 
   @override
@@ -733,15 +781,162 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     super.dispose();
   }
 
+  Widget _buildVideoSurface(VideoController controller) {
+    return RepaintBoundary(
+      key: _videoRepaintKey,
+      child: Video(
+        controller: controller,
+        controls: NoVideoControls,
+        fit: _prefs.fitMode.boxFit,
+        subtitleViewConfiguration: buildVideoSubtitleViewConfiguration(_prefs),
+      ),
+    );
+  }
+
+  Widget _buildControlsOverlay(
+    Player player,
+    String title, {
+    required bool isFullscreen,
+    required VoidCallback onBack,
+    required VoidCallback onToggleOrientation,
+    VoidCallback? onSwipeUpFullscreen,
+    VoidCallback? onSwipeDownExit,
+  }) {
+    return ProVideoControlsOverlay(
+      title: title,
+      isEncrypted: widget.entry.isEncrypted,
+      isFullscreen: isFullscreen,
+      state: _playbackState,
+      preferences: _prefs,
+      onBack: onBack,
+      onTogglePlay: () => unawaited(player.playOrPause()),
+      onSeek: (target) {
+        _userHasSeeked = true;
+        _resumeSettled = true;
+        _isCompleted = false;
+        _lastKnownPositionMs = target.inMilliseconds;
+        unawaited(player.seek(target));
+        unawaited(
+          _persistProgress(positionOverrideMs: target.inMilliseconds),
+        );
+      },
+      onVolumeChange: (vol) => unawaited(player.setVolume(vol)),
+      onSpeedChange: (speed) => unawaited(player.setRate(speed)),
+      onPreferencesChanged: _updatePreferences,
+      onSelectAudioTrack: (id) {
+        final match = player.state.tracks.audio
+            .where((t) => t.id == id)
+            .firstOrNull;
+        if (match != null) {
+          unawaited(player.setAudioTrack(match));
+        }
+      },
+      onSelectSubtitleTrack: (id) {
+        if (id == null) {
+          _userSelectedSubtitle = true;
+          _externalLoadSeq++;
+          _pendingExternalCandidateId = null;
+          setState(() {
+            _activeExternalSubtitleId = null;
+            _loadingExternalSubtitleId = null;
+          });
+          unawaited(player.setSubtitleTrack(SubtitleTrack.no()));
+          _syncPlaybackState(player);
+          return;
+        }
+        if (id.startsWith(_externalTrackPrefix)) {
+          final candidateId = id.substring(_externalTrackPrefix.length);
+          final candidate = widget.externalSubtitles
+              .where((c) => c.id == candidateId)
+              .firstOrNull;
+          if (candidate != null) {
+            unawaited(
+              _selectExternalSubtitle(
+                candidate,
+                userInitiated: true,
+              ),
+            );
+          }
+          return;
+        }
+        final match = player.state.tracks.subtitle
+            .where((t) => t.id == id)
+            .firstOrNull;
+        if (match != null) {
+          _userSelectedSubtitle = true;
+          _externalLoadSeq++;
+          _pendingExternalCandidateId = null;
+          setState(() {
+            _activeExternalSubtitleId = null;
+            _loadingExternalSubtitleId = null;
+          });
+          unawaited(player.setSubtitleTrack(match));
+          _syncPlaybackState(player);
+        }
+      },
+      onToggleOrientation: onToggleOrientation,
+      onSwipeUpFullscreen: onSwipeUpFullscreen,
+      onSwipeDownExit: onSwipeDownExit,
+    );
+  }
+
+  Future<void> _closeOverlay() async {
+    await _persistProgress();
+    widget.onClose?.call();
+  }
+
+  void _triggerRecovery(StreamRecovery action) {
+    final cb = widget.onStreamRecovery;
+    if (cb != null) {
+      cb(action);
+    } else {
+      Navigator.pop(context, action);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final settings = context.watch<AppSettingsProvider>();
+    final s = settings.labels;
     final theme = Theme.of(context);
+    final cs = theme.colorScheme;
     final title = widget.displayTitle ?? widget.entry.displayName;
+    final controller = _controller;
+    final player = _player;
 
     if (_error != null) {
+      if (widget.presentationMode == VideoPresentationMode.mini) {
+        return Material(
+          elevation: 6,
+          borderRadius: BorderRadius.circular(12),
+          color: cs.errorContainer,
+          child: ListTile(
+            dense: true,
+            leading: Icon(Icons.error_outline, color: cs.onErrorContainer),
+            title: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: cs.onErrorContainer),
+            ),
+            trailing: IconButton(
+              icon: Icon(Icons.close_rounded, color: cs.onErrorContainer),
+              onPressed: () => unawaited(_closeOverlay()),
+            ),
+            onTap: widget.onExpand,
+          ),
+        );
+      }
       return Scaffold(
-        appBar: AppBar(title: Text(title)),
+        appBar: AppBar(
+          leading: widget.onClose != null
+              ? IconButton(
+                  icon: const Icon(Icons.close_rounded),
+                  onPressed: () => unawaited(_closeOverlay()),
+                )
+              : null,
+          title: Text(title),
+        ),
         body: Center(
           child: Card(
             margin: const EdgeInsets.all(24),
@@ -753,7 +948,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   Icon(
                     Icons.error_outline,
                     size: 48,
-                    color: theme.colorScheme.error,
+                    color: cs.error,
                   ),
                   const SizedBox(height: 12),
                   Text(
@@ -768,7 +963,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                       maxLines: 3,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
+                        color: cs.onSurfaceVariant,
                       ),
                       textAlign: TextAlign.center,
                     ),
@@ -777,21 +972,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                       alignment: WrapAlignment.center,
                       children: [
                         TextButton(
-                          onPressed: () => Navigator.pop(context, StreamRecovery.retry),
+                          onPressed: () => _triggerRecovery(StreamRecovery.retry),
                           child: Text(settings.t('transfer_retry')),
                         ),
                         TextButton(
-                          onPressed: () => Navigator.pop(context, StreamRecovery.download),
+                          onPressed: () =>
+                              _triggerRecovery(StreamRecovery.download),
                           child: Text(settings.t('action_download')),
                         ),
                       ],
                     ),
-                  ]
-                  else
+                  ] else
                     Text(
                       _error!,
                       style: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
+                        color: cs.onSurfaceVariant,
                       ),
                       textAlign: TextAlign.center,
                     ),
@@ -803,15 +998,277 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       );
     }
 
-    final controller = _controller;
-    final player = _player;
-    return PopScope(
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) {
-          unawaited(_persistProgress());
-        }
-      },
-      child: Scaffold(
+    if (widget.presentationMode == VideoPresentationMode.mini) {
+      final durationMs = _playbackState.duration.inMilliseconds;
+      final progress = durationMs > 0
+          ? (_playbackState.position.inMilliseconds / durationMs).clamp(0.0, 1.0)
+          : 0.0;
+      return GestureDetector(
+        onVerticalDragStart: (_) => _miniDragDy = 0.0,
+        onVerticalDragUpdate: (d) => _miniDragDy += d.delta.dy,
+        onVerticalDragEnd: (_) {
+          if (_miniDragDy < -28) {
+            widget.onExpand?.call();
+          }
+          _miniDragDy = 0.0;
+        },
+        child: Material(
+          key: const ValueKey('video-mini-player'),
+          elevation: 8,
+          shadowColor: Colors.black.withValues(alpha: 0.35),
+          color: cs.surfaceContainerHigh,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(
+              color: cs.outlineVariant.withValues(alpha: 0.4),
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: SizedBox(
+            height: 64,
+            child: Column(
+              children: [
+                Expanded(
+                  child: Row(
+                    children: [
+                      GestureDetector(
+                        onTap: widget.onExpand,
+                        child: AspectRatio(
+                          aspectRatio: 16 / 9,
+                          child: ColoredBox(
+                            color: Colors.black,
+                            child: controller == null
+                                ? const Center(
+                                    child: SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  )
+                                : _buildVideoSurface(controller),
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        child: InkWell(
+                          onTap: widget.onExpand,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  durationMs > 0
+                                      ? '${formatVideoDuration(_playbackState.position)} / ${formatVideoDuration(_playbackState.duration)}'
+                                      : formatVideoDuration(
+                                          _playbackState.position,
+                                        ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: cs.onSurfaceVariant,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          _playbackState.playing
+                              ? Icons.pause_rounded
+                              : Icons.play_arrow_rounded,
+                        ),
+                        onPressed: player == null
+                            ? null
+                            : () => unawaited(player.playOrPause()),
+                      ),
+                      IconButton(
+                        key: const ValueKey('video-mini-close-btn'),
+                        tooltip: s['video_pro_close_tooltip'],
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.close_rounded, size: 20),
+                        onPressed: () => unawaited(_closeOverlay()),
+                      ),
+                    ],
+                  ),
+                ),
+                LinearProgressIndicator(
+                  value: durationMs > 0 ? progress : null,
+                  minHeight: 2,
+                  backgroundColor: Colors.transparent,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (widget.presentationMode == VideoPresentationMode.expanded) {
+      return Material(
+        key: const ValueKey('video-expanded-player'),
+        color: cs.surface,
+        child: Column(
+          children: [
+            ColoredBox(
+              color: Colors.black,
+              child: SafeArea(
+                bottom: false,
+                child: AspectRatio(
+                  aspectRatio: 16 / 9,
+                  child: controller == null || player == null
+                      ? const Center(
+                          child: CircularProgressIndicator(color: Colors.white),
+                        )
+                      : Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            _buildVideoSurface(controller),
+                            _buildControlsOverlay(
+                              player,
+                              title,
+                              isFullscreen: false,
+                              onBack: () => widget.onMinimize?.call(),
+                              onToggleOrientation: () =>
+                                  widget.onEnterFullscreen?.call(),
+                              onSwipeUpFullscreen: widget.onEnterFullscreen,
+                              onSwipeDownExit: widget.onMinimize,
+                            ),
+                          ],
+                        ),
+                ),
+              ),
+            ),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                s['video_pro_swipe_hint']!,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: s['video_pro_fullscreen_tooltip'],
+                          icon: const Icon(Icons.fullscreen_rounded),
+                          onPressed: widget.onEnterFullscreen,
+                        ),
+                        IconButton(
+                          tooltip: s['video_pro_minimize_tooltip'],
+                          icon: const Icon(Icons.keyboard_arrow_down_rounded),
+                          onPressed: widget.onMinimize,
+                        ),
+                        IconButton(
+                          tooltip: s['video_pro_close_tooltip'],
+                          icon: const Icon(Icons.close_rounded),
+                          onPressed: () => unawaited(_closeOverlay()),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Divider(height: 1, color: cs.outlineVariant.withValues(alpha: 0.4)),
+                  if (widget.siblingVideos.isNotEmpty) ...[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+                      child: Text(
+                        s['video_pro_up_next']!,
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: ListView.separated(
+                        padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
+                        itemCount: widget.siblingVideos.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 4),
+                        itemBuilder: (context, index) {
+                          final item = widget.siblingVideos[index];
+                          final isCurrent =
+                              item.messageId == widget.entry.messageId;
+                          return ListTile(
+                            dense: true,
+                            selected: isCurrent,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            leading: Icon(
+                              isCurrent
+                                  ? Icons.play_circle_filled_rounded
+                                  : Icons.movie_outlined,
+                              color: isCurrent
+                                  ? cs.primary
+                                  : cs.onSurfaceVariant,
+                            ),
+                            title: Text(
+                              item.displayName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontWeight: isCurrent
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                            onTap: isCurrent
+                                ? null
+                                : () => widget.onSelectSiblingVideo?.call(item),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final isOverlayFullscreen = widget.onExitFullscreen != null;
+    final body = Scaffold(
       backgroundColor: Colors.black,
       body: controller == null || player == null
           ? const Center(
@@ -820,93 +1277,32 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           : Stack(
               fit: StackFit.expand,
               children: [
-                RepaintBoundary(
-                  key: _videoRepaintKey,
-                  child: Video(
-                    controller: controller,
-                    controls: NoVideoControls,
-                    fit: _prefs.fitMode.boxFit,
-                    subtitleViewConfiguration:
-                        buildVideoSubtitleViewConfiguration(_prefs),
-                  ),
-                ),
-                ProVideoControlsOverlay(
-                  title: title,
-                  isEncrypted: widget.entry.isEncrypted,
-                  state: _playbackState,
-                  preferences: _prefs,
-                  onBack: () => unawaited(_handleBack()),
-                  onTogglePlay: () => unawaited(player.playOrPause()),
-                  onSeek: (target) {
-                    _userHasSeeked = true;
-                    _resumeSettled = true;
-                    _isCompleted = false;
-                    _lastKnownPositionMs = target.inMilliseconds;
-                    unawaited(player.seek(target));
-                    unawaited(
-                      _persistProgress(positionOverrideMs: target.inMilliseconds),
-                    );
-                  },
-                  onVolumeChange: (vol) => unawaited(player.setVolume(vol)),
-                  onSpeedChange: (speed) => unawaited(player.setRate(speed)),
-                  onPreferencesChanged: _updatePreferences,
-                  onSelectAudioTrack: (id) {
-                    final match = player.state.tracks.audio
-                        .where((t) => t.id == id)
-                        .firstOrNull;
-                    if (match != null) {
-                      unawaited(player.setAudioTrack(match));
-                    }
-                  },
-                  onSelectSubtitleTrack: (id) {
-                    if (id == null) {
-                      _userSelectedSubtitle = true;
-                      _externalLoadSeq++;
-                      _pendingExternalCandidateId = null;
-                      setState(() {
-                        _activeExternalSubtitleId = null;
-                        _loadingExternalSubtitleId = null;
-                      });
-                      unawaited(player.setSubtitleTrack(SubtitleTrack.no()));
-                      _syncPlaybackState(player);
-                      return;
-                    }
-                    if (id.startsWith(_externalTrackPrefix)) {
-                      final candidateId =
-                          id.substring(_externalTrackPrefix.length);
-                      final candidate = widget.externalSubtitles
-                          .where((c) => c.id == candidateId)
-                          .firstOrNull;
-                      if (candidate != null) {
-                        unawaited(
-                          _selectExternalSubtitle(
-                            candidate,
-                            userInitiated: true,
-                          ),
-                        );
-                      }
-                      return;
-                    }
-                    final match = player.state.tracks.subtitle
-                        .where((t) => t.id == id)
-                        .firstOrNull;
-                    if (match != null) {
-                      _userSelectedSubtitle = true;
-                      _externalLoadSeq++;
-                      _pendingExternalCandidateId = null;
-                      setState(() {
-                        _activeExternalSubtitleId = null;
-                        _loadingExternalSubtitleId = null;
-                      });
-                      unawaited(player.setSubtitleTrack(match));
-                      _syncPlaybackState(player);
-                    }
-                  },
-                  onToggleOrientation: _toggleOrientation,
+                _buildVideoSurface(controller),
+                _buildControlsOverlay(
+                  player,
+                  title,
+                  isFullscreen: true,
+                  onBack: isOverlayFullscreen
+                      ? widget.onExitFullscreen!
+                      : () => unawaited(_handleBack()),
+                  onToggleOrientation: isOverlayFullscreen
+                      ? widget.onExitFullscreen!
+                      : _toggleOrientation,
+                  onSwipeDownExit: widget.onExitFullscreen,
                 ),
               ],
             ),
-      ),
+    );
+    if (isOverlayFullscreen) {
+      return body;
+    }
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) {
+          unawaited(_persistProgress());
+        }
+      },
+      child: body,
     );
   }
 }

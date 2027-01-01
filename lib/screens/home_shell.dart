@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
+import 'package:collection/collection.dart' show compareNatural;
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,6 +14,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../models/offline_file_record.dart';
 import '../models/vault_entry.dart';
 import '../models/vault_tree.dart';
+import '../models/video_overlay_controller.dart';
 import '../providers/app_settings_provider.dart';
 import '../providers/app_update_provider.dart';
 import '../providers/drive_ui_provider.dart';
@@ -93,6 +95,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   late final OfflineThumbnailService _offlineThumbService;
   late final TvencKeyService _tvencKeyService;
   late final YoutubeSyncService _youtubeSyncService;
+  final VideoOverlayController _videoOverlay = VideoOverlayController();
+  int _videoSessionSeq = 0;
 
   StreamSubscription<void>? _channelSub;
   StreamSubscription<List<SharedMediaFile>>? _shareSub;
@@ -260,6 +264,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshTvencLockState() async {
+    _videoOverlay.handleVaultLockEpoch(_tvencKeyService.lockEpoch);
     bool unlocked = false;
     try {
       unlocked = await _tvencKeyService.isUnlocked();
@@ -314,6 +319,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _offlineThumbService.dispose();
     _tvencKeyService.dispose();
     _youtubeSyncService.dispose();
+    _videoOverlay.dispose();
     unawaited(_sharedVaultManager.dispose());
     _vaultProvider.dispose();
     _driveUi.dispose();
@@ -1189,10 +1195,37 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
   }
 
+  List<VaultEntry> _collectSiblingVideos(
+    VaultEntry current,
+    List<VaultEntry> allEntries,
+  ) {
+    final parent = canonicalVaultPath(current.parent);
+    final byId = <int, VaultEntry>{};
+    for (final e in allEntries) {
+      if (e.isDir) continue;
+      if (canonicalVaultPath(e.parent) != parent) continue;
+      if (viewerKindOf(e.displayName, isEncryptedVideo: e.isEncrypted) !=
+          ViewerKind.video) {
+        continue;
+      }
+      byId[e.messageId] = e;
+    }
+    byId[current.messageId] = current;
+    final list = byId.values.toList()
+      ..sort(
+        (a, b) => compareNatural(
+          a.displayName.toLowerCase(),
+          b.displayName.toLowerCase(),
+        ),
+      );
+    return list;
+  }
+
   Future<
       ({
         List<ExternalSubtitleCandidate> candidates,
         ExternalSubtitleLoader loader,
+        List<VaultEntry> siblingVideos,
       })> _prepareExternalSubtitles({
     required int chatId,
     required VaultEntry entry,
@@ -1220,13 +1253,18 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       offlineRecords: offlineRecords,
       preferredLanguage: preferredLanguage,
     );
+    final siblingVideos = _collectSiblingVideos(entry, vaultEntries);
     final loader = ExternalSubtitleLoader(
       chatId: chatId,
       vault: vault,
       offlineService: _offlineService,
       tvencKeyService: _tvencKeyService,
     );
-    return (candidates: candidates, loader: loader);
+    return (
+      candidates: candidates,
+      loader: loader,
+      siblingVideos: siblingVideos,
+    );
   }
 
   Future<TvencDerivedFileKey?> _resolveFileKeyForEncryptedFile(
@@ -1294,34 +1332,51 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       }
       final activeProxy = proxySession;
       final activeSubLoader = subtitleLoader;
+      final lockEpoch = _tvencKeyService.lockEpoch;
       proxySession = null;
       subtitleLoader = null;
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => VideoPlayerScreen(
-            chatId: chatId,
-            entry: entry,
-            mediaUri: activeProxy.streamUri.toString(),
-            localSourcePath: localPath,
-            thumbnailService: _offlineThumbService,
-            progressDb: progressDb,
-            displayTitle: displayTitle ?? entry.displayName,
-            externalSubtitles: subs.candidates,
-            onLoadExternalSubtitle: activeSubLoader.resolveToLocalFile,
-            onDisposeAsync: () async {
-              await Future.wait([
-                activeSubLoader.dispose(),
-                activeProxy.dispose(),
-              ]);
-            },
-          ),
+      _videoOverlay.open(
+        ActiveVideoSession(
+          sessionId: 'enc:${chatId}_${entry.messageId}_${++_videoSessionSeq}',
+          chatId: chatId,
+          entry: entry,
+          mediaUri: activeProxy.streamUri.toString(),
+          localSourcePath: localPath,
+          displayTitle: displayTitle ?? entry.displayName,
+          externalSubtitles: subs.candidates,
+          onLoadExternalSubtitle: activeSubLoader.resolveToLocalFile,
+          siblingVideos: subs.siblingVideos,
+          onSelectSiblingVideo: (next) {
+            if (vault != null && entryDb != null) {
+              unawaited(
+                _previewFileFrom(
+                  next,
+                  vault: vault,
+                  entryDb: entryDb,
+                  chatId: chatId,
+                ),
+              );
+            } else {
+              unawaited(_openFile(next));
+            }
+          },
+          unlockedAtLockEpoch: lockEpoch,
+          onDisposeAsync: () async {
+            await Future.wait([
+              activeSubLoader.dispose(),
+              activeProxy.dispose(),
+            ]);
+          },
+          onClosed: () {
+            if (mounted) {
+              unawaited(
+                _ensureOfflineThumbnailAfterPlayback(chatId, entry.messageId),
+              );
+            }
+          },
         ),
-      ).whenComplete(() {
-        if (mounted) {
-          unawaited(_ensureOfflineThumbnailAfterPlayback(chatId, entry.messageId));
-        }
-      });
+        initialMode: VideoPresentationMode.expanded,
+      );
     } catch (err) {
       await subtitleLoader?.dispose();
       await proxySession?.dispose();
@@ -1376,29 +1431,42 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       await subs.loader.dispose();
       return;
     }
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => VideoPlayerScreen(
-          chatId: chatId,
-          entry: entry,
-          mediaUri: Uri.file(localPath).toString(),
-          localSourcePath: localPath,
-          thumbnailService: _offlineThumbService,
-          progressDb: progressDb,
-          displayTitle: displayTitle ?? entry.displayName,
-          externalSubtitles: subs.candidates,
-          onLoadExternalSubtitle: subs.loader.resolveToLocalFile,
-          onDisposeAsync: subs.loader.dispose,
-        ),
+    _videoOverlay.open(
+      ActiveVideoSession(
+        sessionId: 'local:${chatId}_${entry.messageId}_${++_videoSessionSeq}',
+        chatId: chatId,
+        entry: entry,
+        mediaUri: Uri.file(localPath).toString(),
+        localSourcePath: localPath,
+        displayTitle: displayTitle ?? entry.displayName,
+        externalSubtitles: subs.candidates,
+        onLoadExternalSubtitle: subs.loader.resolveToLocalFile,
+        siblingVideos: subs.siblingVideos,
+        onSelectSiblingVideo: (next) {
+          if (vault != null && entryDb != null) {
+            unawaited(
+              _previewFileFrom(
+                next,
+                vault: vault,
+                entryDb: entryDb,
+                chatId: chatId,
+              ),
+            );
+          } else {
+            unawaited(_openFile(next));
+          }
+        },
+        onDisposeAsync: subs.loader.dispose,
+        onClosed: () {
+          if (mounted) {
+            unawaited(
+              _ensureOfflineThumbnailAfterPlayback(chatId, entry.messageId),
+            );
+          }
+        },
       ),
-    ).whenComplete(() {
-      if (mounted) {
-        unawaited(
-          _ensureOfflineThumbnailAfterPlayback(chatId, entry.messageId),
-        );
-      }
-    });
+      initialMode: VideoPresentationMode.expanded,
+    );
   }
 
   void _navigateToViewer({
@@ -1707,18 +1775,63 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       if (!mounted || closed) return null;
       hideLoading();
       final uri = proxy.streamUri.toString();
-      route = MaterialPageRoute<StreamRecovery>(
-        builder: (_) => VideoPlayerScreen(
+      final activeProxy = proxy;
+      final activeSource = source;
+      final activeSubLoader = subtitleLoader;
+      final activeUnlockedAt = unlockedAt;
+      // Transfer ownership to VideoOverlayController so the stream remains live
+      // while switching between mini, expanded, and fullscreen modes.
+      proxy = null;
+      source = null;
+      subtitleLoader = null;
+      _videoOverlay.open(
+        ActiveVideoSession(
+          sessionId: 'stream:${vault.chatId}_${entry.messageId}_${++_videoSessionSeq}',
           chatId: vault.chatId,
           entry: entry,
           mediaUri: uri,
-          progressDb: accountDb,
           streaming: true,
+          displayTitle: entry.displayName,
           externalSubtitles: subs.candidates,
-          onLoadExternalSubtitle: subtitleLoader?.resolveToLocalFile,
+          onLoadExternalSubtitle: activeSubLoader.resolveToLocalFile,
+          siblingVideos: subs.siblingVideos,
+          onSelectSiblingVideo: (next) => unawaited(
+            _previewFileFrom(
+              next,
+              vault: vault,
+              entryDb: entryDb,
+              chatId: vault.chatId,
+            ),
+          ),
+          unlockedAtLockEpoch: activeUnlockedAt,
+          onDisposeAsync: () async {
+            await Future.wait([
+              activeSubLoader.dispose(),
+              activeProxy.dispose(),
+              activeSource.dispose(),
+            ]);
+          },
+          onStreamRecovery: (action) async {
+            await _videoOverlay.close();
+            if (!mounted) return;
+            if (action == StreamRecovery.retry) {
+              unawaited(
+                _previewFileFrom(
+                  entry,
+                  vault: vault,
+                  entryDb: entryDb,
+                  chatId: vault.chatId,
+                ),
+              );
+            } else if (action == StreamRecovery.download) {
+              final (task, done) = vault.enqueueDownload(entry);
+              unawaited(_showDownloadProgress(task, done));
+            }
+          },
         ),
+        initialMode: VideoPresentationMode.expanded,
       );
-      return await navigator.push(route);
+      return null;
     } catch (e) {
       debugPrint('[VideoStream] Failed ${entry.name}: $e');
       hideLoading();
@@ -2189,19 +2302,24 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
           final inResultFolder = ui.section == DriveSection.vault &&
               vp.scope == BrowseScope.folders && vp.currentFolder == ui.resultFolder;
-          final canPopRoute = !ui.searchOpen && !inResultFolder &&
-              ui.selectedMessageIds.isEmpty &&
-              !(ui.section == DriveSection.vault &&
-                  vp.scope == BrowseScope.folders &&
-                  vp.currentFolder != '/' &&
-                  vp.currentFolder != kTrashFolder) &&
-              !(ui.section == DriveSection.sharedVaults &&
-                  sv.activeVaultId != null);
+          return ListenableBuilder(
+            listenable: _videoOverlay,
+            builder: (context, _) {
+              final canPopRoute = !_videoOverlay.capturesBack &&
+                  !ui.searchOpen && !inResultFolder &&
+                  ui.selectedMessageIds.isEmpty &&
+                  !(ui.section == DriveSection.vault &&
+                      vp.scope == BrowseScope.folders &&
+                      vp.currentFolder != '/' &&
+                      vp.currentFolder != kTrashFolder) &&
+                  !(ui.section == DriveSection.sharedVaults &&
+                      sv.activeVaultId != null);
 
-          return PopScope(
-            canPop: canPopRoute,
+              return PopScope(
+                canPop: canPopRoute,
             onPopInvokedWithResult: (bool didPop, Object? _) {
               if (didPop) return;
+              if (_videoOverlay.handleBack()) return;
               if (ui.selectedMessageIds.isNotEmpty) {
                 ui.clearSelection();
               } else if (ui.searchOpen) {
@@ -2227,7 +2345,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 }
               }
             },
-            child: Scaffold(
+            child: Stack(
+              children: [
+                Scaffold(
               drawer: (!wide && !compact)
                   ? DriveSidebarDrawer(
                       ownedVaults: ownedVaults,
@@ -2393,7 +2513,58 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                   ],
                 ),
               ),
+                ),
+                ListenableBuilder(
+                  listenable: _videoOverlay,
+                  builder: (context, _) {
+                    final active = _videoOverlay.activeSession;
+                    if (active == null) return const SizedBox.shrink();
+                    final mode = _videoOverlay.mode;
+                    final playerWidget = VideoPlayerScreen(
+                      key: ValueKey<String>(active.sessionId),
+                      chatId: active.chatId,
+                      entry: active.entry,
+                      mediaUri: active.mediaUri,
+                      streaming: active.streaming,
+                      localSourcePath: active.localSourcePath,
+                      thumbnailService: _offlineThumbService,
+                      progressDb: session.accountDb,
+                      displayTitle: active.displayTitle,
+                      externalSubtitles: active.externalSubtitles,
+                      onLoadExternalSubtitle: active.onLoadExternalSubtitle,
+                      siblingVideos: active.siblingVideos,
+                      onSelectSiblingVideo: active.onSelectSiblingVideo,
+                      presentationMode: mode,
+                      onMinimize: _videoOverlay.minimize,
+                      onExpand: _videoOverlay.expand,
+                      onEnterFullscreen: _videoOverlay.enterFullscreen,
+                      onExitFullscreen: _videoOverlay.exitFullscreen,
+                      onClose: () => unawaited(_videoOverlay.close()),
+                      onStreamRecovery: active.onStreamRecovery != null
+                          ? (a) => unawaited(active.onStreamRecovery!(a))
+                          : null,
+                    );
+                    if (mode == VideoPresentationMode.mini) {
+                      final bottomOffset = compact
+                          ? (kBottomNavigationBarHeight +
+                              MediaQuery.paddingOf(context).bottom +
+                              12.0)
+                          : 16.0;
+                      return Positioned(
+                        left: compact ? 8 : null,
+                        right: compact ? 8 : 16,
+                        bottom: bottomOffset,
+                        width: compact ? null : 360,
+                        child: playerWidget,
+                      );
+                    }
+                    return Positioned.fill(child: playerWidget);
+                  },
+                ),
+              ],
             ),
+              );
+            },
           );
         },
       ),
