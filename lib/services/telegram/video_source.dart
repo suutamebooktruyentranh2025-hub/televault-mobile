@@ -69,41 +69,56 @@ class TelegramVideoSource {
     for (final part in _parts) {
       if (count == 0) break;
       if (offset >= part.offset + part.size) continue;
-      final id = await (_ids[part.messageId] ??= resolve(part.messageId).catchError((
-        Object e,
-        StackTrace st,
-      ) {
-        _ids.remove(part.messageId);
-        Error.throwWithStackTrace(e, st);
-      }));
-      if (closed()) throw StateError('Closed video');
-      final windows = _clients[td] ??= {};
-      final window = _files.putIfAbsent(id, () {
-        final shared = windows[id] ??= _Window(td, id);
-        shared.users++;
-        return shared;
-      });
       final start = offset - part.offset;
       final length = min(count, part.size - start);
       final windowSize = cacheBudget.clamp(256 * 1024, 2 * 1024 * 1024);
-      final bytes = await window.read(
-        start,
-        length,
-        part.size,
-        windowSize,
-        previewBudget == null ? null : _reserve,
-        closed,
-        stallKickInterval: stallKickInterval,
-        stallTimeout: stallTimeout,
-        onStallRefresh: () async {
-          try {
-            final refreshed = await resolve(part.messageId);
-            if (!closed()) _ids[part.messageId] = Future<int>.value(refreshed);
-          } catch (_) {
-            // Best-effort file_reference refresh on stall.
+      late final _Window window;
+      late final Uint8List bytes;
+      var switchAttempts = 0;
+      while (true) {
+        final id =
+            await (_ids[part.messageId] ??= resolve(part.messageId).catchError((
+          Object e,
+          StackTrace st,
+        ) {
+          _ids.remove(part.messageId);
+          Error.throwWithStackTrace(e, st);
+        }));
+        if (closed()) throw StateError('Closed video');
+        final windows = _clients[td] ??= {};
+        final currentWindow = _files.putIfAbsent(id, () {
+          final shared = windows[id] ??= _Window(td, id);
+          shared.users++;
+          return shared;
+        });
+        try {
+          bytes = await currentWindow.read(
+            start,
+            length,
+            part.size,
+            windowSize,
+            previewBudget == null ? null : _reserve,
+            closed,
+            stallKickInterval: stallKickInterval,
+            stallTimeout: stallTimeout,
+            onStallRefresh: () async {
+              final refreshed = await resolve(part.messageId);
+              if (!closed()) {
+                _ids[part.messageId] = Future<int>.value(refreshed);
+              }
+              return refreshed;
+            },
+          );
+          window = currentWindow;
+          break;
+        } on _FileIdChangedException catch (e) {
+          if (closed()) throw StateError('Closed video');
+          _ids[part.messageId] = Future<int>.value(e.fileId);
+          if (++switchAttempts > 3) {
+            throw TimeoutException('Video file id changed repeatedly');
           }
-        },
-      );
+        }
+      }
       if (closed()) throw StateError('Closed video');
       result.add(bytes);
       offset += length;
@@ -138,6 +153,11 @@ class TelegramVideoSource {
   }
 }
 
+class _FileIdChangedException implements Exception {
+  final int fileId;
+  const _FileIdChangedException(this.fileId);
+}
+
 /// TDLib maintains one active offset per file. Serialize short reads across
 /// players and let a full download take over without changing its offset.
 class _Window {
@@ -164,6 +184,55 @@ class _Window {
     Map<String, dynamic> args = const {},
   ]) => td.send({'@type': method, 'file_id': id, ...args});
 
+  Future<T> _awaitBounded<T>(
+    Future<T> future,
+    Stopwatch timer,
+    Duration stallTimeout,
+    bool Function() closed,
+  ) async {
+    if (closed()) throw StateError('Closed video');
+    final remaining = stallTimeout - timer.elapsed;
+    if (remaining <= Duration.zero) {
+      throw TimeoutException('Video stalled');
+    }
+    final completer = Completer<T>();
+    Timer? cancelPoll;
+    Timer? deadlineTimer;
+
+    void finishError(Object error, [StackTrace? stackTrace]) {
+      if (!completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
+    }
+
+    deadlineTimer = Timer(remaining, () {
+      finishError(TimeoutException('Video stalled'));
+    });
+    cancelPoll = Timer.periodic(const Duration(milliseconds: 25), (_) {
+      if (closed()) {
+        finishError(StateError('Closed video'));
+      }
+    });
+
+    future.then(
+      (value) {
+        if (!completer.isCompleted) {
+          completer.complete(value);
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        finishError(error, stackTrace);
+      },
+    );
+
+    try {
+      return await completer.future;
+    } finally {
+      cancelPoll.cancel();
+      deadlineTimer.cancel();
+    }
+  }
+
   Future<Uint8List> read(
     int start,
     int length,
@@ -173,7 +242,7 @@ class _Window {
     bool Function() closed, {
     Duration stallKickInterval = const Duration(seconds: 8),
     Duration stallTimeout = const Duration(seconds: 45),
-    Future<void> Function()? onStallRefresh,
+    Future<int?> Function()? onStallRefresh,
   }) {
     final next = _tail.then(
       (_) => _read(
@@ -201,7 +270,7 @@ class _Window {
     bool Function() closed, {
     required Duration stallKickInterval,
     required Duration stallTimeout,
-    Future<void> Function()? onStallRefresh,
+    Future<int?> Function()? onStallRefresh,
   }) async {
     final output = BytesBuilder(copy: false);
     var offset = start;
@@ -319,26 +388,67 @@ class _Window {
                 stallKickInterval.inMilliseconds) {
           kickCount++;
           try {
-            await _send('cancelDownloadFile', {'only_if_pending': false});
+            await _awaitBounded(
+              _send('cancelDownloadFile', {'only_if_pending': false}),
+              timer,
+              stallTimeout,
+              closed,
+            );
+          } on StateError {
+            rethrow;
+          } on TimeoutException {
+            if (closed()) throw StateError('Closed video');
+            if (timer.elapsed >= stallTimeout) rethrow;
           } catch (_) {
             // Best-effort cancel so TDLib resets an active stalled download.
           }
-          try {
-            await onStallRefresh?.call();
-          } catch (_) {
-            // Best-effort file_reference refresh.
+          int? refreshedId;
+          if (onStallRefresh != null) {
+            try {
+              refreshedId = await _awaitBounded(
+                onStallRefresh(),
+                timer,
+                stallTimeout,
+                closed,
+              );
+            } on StateError {
+              rethrow;
+            } on TimeoutException {
+              if (closed()) throw StateError('Closed video');
+              if (timer.elapsed >= stallTimeout) rethrow;
+            } catch (_) {
+              // Best-effort file_reference refresh.
+            }
+          }
+          if (closed()) throw StateError('Closed video');
+          if (refreshedId != null && refreshedId != id) {
+            _requested = false;
+            throw _FileIdChangedException(refreshedId);
           }
           if (kickCount >= 2) {
             try {
-              await td.send({
-                '@type': 'setNetworkType',
-                'type': {'@type': 'networkTypeOther'},
-              });
+              await _awaitBounded(
+                td.send({
+                  '@type': 'setNetworkType',
+                  'type': {'@type': 'networkTypeOther'},
+                }),
+                timer,
+                stallTimeout,
+                closed,
+              );
+            } on StateError {
+              rethrow;
+            } on TimeoutException {
+              if (closed()) throw StateError('Closed video');
+              if (timer.elapsed >= stallTimeout) rethrow;
             } catch (_) {
               // Best-effort DC socket reset on persistent stall.
             }
           }
           if (closed()) throw StateError('Closed video');
+          if (timer.elapsed >= stallTimeout) {
+            throw TimeoutException('Video stalled');
+          }
           _requested = false;
         }
         if (!td.hasFullDownload(id) &&

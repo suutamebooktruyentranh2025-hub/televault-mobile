@@ -138,3 +138,24 @@ VaultEntry? resolveNextSiblingVideo({
   }
   return siblingVideos[currentIndex + 1];
 }
+
+/// Returns true when a throttled or post-recovery playback recheck should
+/// escalate to the next recovery attempt.
+bool shouldEscalateStalledRecovery({
+  required bool streaming,
+  required bool hasError,
+  required bool playing,
+  required bool buffering,
+  required bool completed,
+  required int currentPositionMs,
+  required int stalledAtMs,
+  int progressThresholdMs = 500,
+}) {
+  if (!streaming || hasError) return false;
+  if (completed) return true;
+  if (playing && buffering) return true;
+  if (playing && (currentPositionMs - stalledAtMs).abs() <= progressThresholdMs) {
+    return true;
+  }
+  return false;
+}

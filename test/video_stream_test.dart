@@ -406,4 +406,84 @@ void main() {
     expect(resets, isNotEmpty);
     expect(resets.first['type'], {'@type': 'networkTypeOther'});
   });
+
+  test('stall refresh is bounded by remaining stallTimeout', () async {
+    td.stall = true;
+    td.activeWhileStalled = true;
+    var resolveCalls = 0;
+    final video = TelegramVideoSource(
+      td: td,
+      resolve: (id) async {
+        resolveCalls++;
+        if (resolveCalls >= 2) {
+          await Future<void>.delayed(const Duration(seconds: 2));
+        }
+        return id;
+      },
+      size: 4,
+      parts: const [VaultFilePart(messageId: 1, offset: 0, size: 4)],
+      stallKickInterval: const Duration(milliseconds: 40),
+      stallTimeout: const Duration(milliseconds: 160),
+    );
+    addTearDown(video.dispose);
+
+    final sw = Stopwatch()..start();
+    await expectLater(video.read(0, 2), throwsA(isA<TimeoutException>()));
+    sw.stop();
+    expect(sw.elapsedMilliseconds, lessThan(600));
+  });
+
+  test('cancellation aborts a hanging stall refresh promptly', () async {
+    td.stall = true;
+    td.activeWhileStalled = true;
+    var resolveCalls = 0;
+    var cancelled = false;
+    final refreshStarted = Completer<void>();
+    final video = TelegramVideoSource(
+      td: td,
+      resolve: (id) async {
+        resolveCalls++;
+        if (resolveCalls >= 2) {
+          if (!refreshStarted.isCompleted) refreshStarted.complete();
+          await Future<void>.delayed(const Duration(seconds: 2));
+        }
+        return id;
+      },
+      size: 4,
+      parts: const [VaultFilePart(messageId: 1, offset: 0, size: 4)],
+      stallKickInterval: const Duration(milliseconds: 30),
+      stallTimeout: const Duration(seconds: 5),
+    );
+    addTearDown(video.dispose);
+
+    final sw = Stopwatch()..start();
+    final readFuture = video.read(0, 2, cancelled: () => cancelled);
+    await refreshStarted.future;
+    cancelled = true;
+    await expectLater(readFuture, throwsStateError);
+    sw.stop();
+    expect(sw.elapsedMilliseconds, lessThan(500));
+  });
+
+  test('stall refresh switches to new file_id returned by resolve', () async {
+    td.stallUntilCancel = true;
+    td.activeWhileStalled = true;
+    var resolveCalls = 0;
+    final video = TelegramVideoSource(
+      td: td,
+      resolve: (id) async {
+        resolveCalls++;
+        return resolveCalls == 1 ? 1 : 2;
+      },
+      size: 4,
+      parts: const [VaultFilePart(messageId: 1, offset: 0, size: 4)],
+      stallKickInterval: const Duration(milliseconds: 40),
+      stallTimeout: const Duration(milliseconds: 600),
+    );
+    addTearDown(video.dispose);
+
+    // File 2 contains [4, 5, 6, 7].
+    expect(await video.read(0, 2), [4, 5]);
+    expect(resolveCalls, greaterThanOrEqualTo(2));
+  });
 }

@@ -508,4 +508,98 @@ void main() {
       );
     });
   });
+
+  group('shouldEscalateStalledRecovery', () {
+    test('escalates when streaming has no error and is completed, buffering, or stuck',
+        () {
+      expect(
+        shouldEscalateStalledRecovery(
+          streaming: true,
+          hasError: false,
+          playing: false,
+          buffering: false,
+          completed: true,
+          currentPositionMs: 42000,
+          stalledAtMs: 42000,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldEscalateStalledRecovery(
+          streaming: true,
+          hasError: false,
+          playing: true,
+          buffering: true,
+          completed: false,
+          currentPositionMs: 42000,
+          stalledAtMs: 42000,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldEscalateStalledRecovery(
+          streaming: true,
+          hasError: false,
+          playing: true,
+          buffering: false,
+          completed: false,
+          currentPositionMs: 42300,
+          stalledAtMs: 42000,
+        ),
+        isTrue,
+      );
+    });
+
+    test('does not escalate when paused, errored, non-streaming, or progressing',
+        () {
+      expect(
+        shouldEscalateStalledRecovery(
+          streaming: false,
+          hasError: false,
+          playing: true,
+          buffering: true,
+          completed: false,
+          currentPositionMs: 42000,
+          stalledAtMs: 42000,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldEscalateStalledRecovery(
+          streaming: true,
+          hasError: true,
+          playing: true,
+          buffering: true,
+          completed: false,
+          currentPositionMs: 42000,
+          stalledAtMs: 42000,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldEscalateStalledRecovery(
+          streaming: true,
+          hasError: false,
+          playing: false,
+          buffering: true,
+          completed: false,
+          currentPositionMs: 42000,
+          stalledAtMs: 42000,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldEscalateStalledRecovery(
+          streaming: true,
+          hasError: false,
+          playing: true,
+          buffering: false,
+          completed: false,
+          currentPositionMs: 44000,
+          stalledAtMs: 42000,
+        ),
+        isFalse,
+      );
+    });
+  });
 }

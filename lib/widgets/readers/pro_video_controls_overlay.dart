@@ -155,7 +155,8 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
   bool _controlsVisible = true;
   bool _locked = false;
   bool _sliderDidMove = false;
-  double _brightness = 1.0;
+  double _nativeBrightness = 1.0;
+  double _softwareBrightness = 1.0;
   double _deviceVolume = 0.5;
   bool _systemBrightnessActive = false;
   bool get _isMobilePlatform => Platform.isAndroid || Platform.isIOS;
@@ -198,7 +199,7 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
       unawaited(
         DeviceMediaControlsPlatform.getScreenBrightness().then((v) {
           if (mounted && v != null && !_systemBrightnessActive) {
-            _brightness = v;
+            _nativeBrightness = v;
           }
         }),
       );
@@ -511,7 +512,8 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
     switch (action) {
       case VideoVerticalSwipeAction.brightness:
         _dragMode = _DragMode.brightness;
-        _dragStartValue = _brightness;
+        _dragStartValue =
+            _isMobilePlatform ? _nativeBrightness : _softwareBrightness;
         _dragAccumulatedDy = 0.0;
         if (_isMobilePlatform && !_systemBrightnessActive) {
           unawaited(
@@ -520,7 +522,7 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
                   v != null &&
                   _dragMode == _DragMode.brightness &&
                   _dragAccumulatedDy.abs() < 4.0) {
-                _brightness = v;
+                _nativeBrightness = v;
                 _dragStartValue = v;
               }
             }),
@@ -573,10 +575,12 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
       final minVal = _isMobilePlatform ? 0.01 : 0.15;
       final next = (_dragStartValue + deltaFraction).clamp(minVal, 1.0);
       final percent = (next * 100).round();
-      setState(() => _brightness = next);
       if (_isMobilePlatform) {
+        _nativeBrightness = next;
         _systemBrightnessActive = true;
         unawaited(DeviceMediaControlsPlatform.setScreenBrightness(next));
+      } else {
+        setState(() => _softwareBrightness = next);
       }
       _showSideMeter(
         isLeft: true,
@@ -755,11 +759,12 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
         ),
 
         // In-player brightness dimming overlay (fallback for desktop/tests)
-        if (!_systemBrightnessActive && _brightness < 0.999)
+        if (!_isMobilePlatform && _softwareBrightness < 0.999)
           IgnorePointer(
             child: ColoredBox(
+              key: const ValueKey('video-pro-software-dimmer'),
               color: Colors.black.withValues(
-                alpha: ((1.0 - _brightness) * 0.78).clamp(0.0, 0.78),
+                alpha: ((1.0 - _softwareBrightness) * 0.78).clamp(0.0, 0.78),
               ),
             ),
           ),

@@ -155,7 +155,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   int _midStreamRecoveries = 0;
   static const int _maxMidStreamRecoveries = 3;
   static const Duration _bufferingStallTimeout = Duration(seconds: 25);
+  static const Duration _recoveryCooldown = Duration(milliseconds: 800);
+  static const Duration _postRecoveryRecheckDelay = Duration(seconds: 8);
   Timer? _bufferingStallTimer;
+  Timer? _recoveryRecheckTimer;
   DateTime? _lastMidStreamRecoveryAt;
   DateTime? _manualSeekToStartGraceUntil;
   DateTime? _lastResumeSeekAt;
@@ -459,12 +462,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   Future<void> _selectExternalSubtitle(
     ExternalSubtitleCandidate candidate, {
     required bool userInitiated,
+    bool forceRestore = false,
   }) async {
     final player = _player;
     if (player == null || !mounted) return;
     if (userInitiated) {
       _userSelectedSubtitle = true;
-    } else if (_userSelectedSubtitle) {
+    } else if (!forceRestore && _userSelectedSubtitle) {
       return;
     }
 
@@ -730,6 +734,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
               _lastKnownPositionMs = posMs;
             }
             if (posMs > prevPosMs) {
+              _recoveryRecheckTimer?.cancel();
+              _recoveryRecheckTimer = null;
               _updateBufferingStallWatchdog(player);
             }
             final withinGuard = _resumeGuardUntil != null &&
@@ -1032,6 +1038,29 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     });
   }
 
+  void _scheduleRecoveryRecheck(
+    Player player,
+    int stalledAtMs,
+    Duration delay,
+  ) {
+    _recoveryRecheckTimer?.cancel();
+    _recoveryRecheckTimer = Timer(delay, () {
+      _recoveryRecheckTimer = null;
+      if (!mounted || _player != player || _error != null) return;
+      if (shouldEscalateStalledRecovery(
+        streaming: widget.streaming,
+        hasError: _error != null,
+        playing: player.state.playing,
+        buffering: player.state.buffering,
+        completed: player.state.completed,
+        currentPositionMs: player.state.position.inMilliseconds,
+        stalledAtMs: stalledAtMs,
+      )) {
+        _recoverMidStreamAbort(player, stalledAtMs, forceReopen: true);
+      }
+    });
+  }
+
   void _recoverMidStreamAbort(
     Player player,
     int resumeAtMs, {
@@ -1043,20 +1072,28 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     unawaited(_persistProgress(positionOverrideMs: resumeAtMs));
     final now = DateTime.now();
     if (_lastMidStreamRecoveryAt != null &&
-        now.difference(_lastMidStreamRecoveryAt!) <
-            const Duration(milliseconds: 800)) {
+        now.difference(_lastMidStreamRecoveryAt!) < _recoveryCooldown) {
+      final remaining = _recoveryCooldown -
+          now.difference(_lastMidStreamRecoveryAt!) +
+          const Duration(milliseconds: 50);
+      _scheduleRecoveryRecheck(player, resumeAtMs, remaining);
       return;
     }
+    _recoveryRecheckTimer?.cancel();
+    _recoveryRecheckTimer = null;
     _lastMidStreamRecoveryAt = now;
     if (_midStreamRecoveries < _maxMidStreamRecoveries) {
       _midStreamRecoveries++;
       final shouldReopen = forceReopen || _midStreamRecoveries >= 2;
       _lastKnownPositionMs = resumeAtMs;
       if (shouldReopen) {
+        final restoreSubId = _activeExternalSubtitleId;
         debugPrint(
           '[VideoStream] stalled/EOF $_progressKey (#$_midStreamRecoveries) '
           '— reopening stream at ${resumeAtMs}ms',
         );
+        _externalMpvTrackIds.clear();
+        _pendingExternalCandidateId = null;
         _targetResumeMs = resumeAtMs;
         _resumeSeekStarted = false;
         _resumeSettled = false;
@@ -1064,11 +1101,38 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _snapBackRecoveries = 0;
         _userHasSeeked = false;
         _isCompleted = false;
+        _scheduleRecoveryRecheck(player, resumeAtMs, _postRecoveryRecheckDelay);
         unawaited(
-          player.open(Media(widget.mediaUri), play: true).then((_) {
+          player.open(Media(widget.mediaUri), play: true).then((_) async {
             if (!mounted || _player != player) return;
+            if ((_prefs.playbackSpeed - 1.0).abs() > 0.01) {
+              await player.setRate(_prefs.playbackSpeed);
+            }
+            if (_prefs.loopVideo) {
+              await player.setPlaylistMode(PlaylistMode.single);
+            }
             if (_lastKnownDurationMs > 0) {
               unawaited(_startInitialResume(player));
+            }
+            if (restoreSubId != null) {
+              final match = widget.externalSubtitles
+                  .where((c) => c.id == restoreSubId)
+                  .firstOrNull;
+              if (match != null && mounted && _player == player) {
+                unawaited(
+                  _selectExternalSubtitle(
+                    match,
+                    userInitiated: false,
+                    forceRestore: true,
+                  ),
+                );
+              }
+            }
+            _updateBufferingStallWatchdog(player);
+          }).catchError((Object e) {
+            debugPrint('[VideoStream] reopen failed $_progressKey: $e');
+            if (mounted && _player == player) {
+              _scheduleRecoveryRecheck(player, resumeAtMs, _recoveryCooldown);
             }
           }),
         );
@@ -1077,12 +1141,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           '[VideoStream] premature EOF $_progressKey (#$_midStreamRecoveries) '
           '— re-seeking to ${resumeAtMs}ms',
         );
+        _scheduleRecoveryRecheck(player, resumeAtMs, _postRecoveryRecheckDelay);
         unawaited(
-          player
-              .seek(Duration(milliseconds: resumeAtMs))
-              .then((_) {
+          player.seek(Duration(milliseconds: resumeAtMs)).then((_) {
             if (mounted && _player == player && !player.state.playing) {
               return player.play();
+            }
+            return null;
+          }).catchError((Object e) {
+            debugPrint('[VideoStream] recovery seek failed $_progressKey: $e');
+            if (mounted && _player == player) {
+              _scheduleRecoveryRecheck(player, resumeAtMs, _recoveryCooldown);
             }
             return null;
           }),
@@ -1315,6 +1384,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _saveTimer?.cancel();
     _bufferingStallTimer?.cancel();
     _bufferingStallTimer = null;
+    _recoveryRecheckTimer?.cancel();
+    _recoveryRecheckTimer = null;
     _resumePlayFallbackTimer?.cancel();
     if (_controllerIdListener != null) {
       _controller?.id.removeListener(_controllerIdListener!);
