@@ -17,6 +17,9 @@ import '../../providers/app_settings_provider.dart';
 import '../../services/index_db.dart';
 import '../../services/offline_thumbnail_service.dart';
 import '../../utils/file_viewer_kind.dart';
+import '../../utils/video_playback_resume.dart';
+import '../../utils/video_subtitle_discovery.dart';
+import '../../utils/video_subtitle_style.dart';
 import '../../widgets/readers/pro_video_controls_overlay.dart';
 
 enum StreamRecovery { retry, download }
@@ -34,6 +37,9 @@ class VideoPlayerScreen extends StatefulWidget {
   final OfflineThumbnailService? thumbnailService;
   final IndexDb progressDb;
   final String? displayTitle;
+  final List<ExternalSubtitleCandidate> externalSubtitles;
+  final Future<String?> Function(ExternalSubtitleCandidate candidate)?
+      onLoadExternalSubtitle;
   final Future<void> Function()? onDisposeAsync;
 
   const VideoPlayerScreen({
@@ -46,6 +52,8 @@ class VideoPlayerScreen extends StatefulWidget {
     this.thumbnailService,
     required this.progressDb,
     this.displayTitle,
+    this.externalSubtitles = const <ExternalSubtitleCandidate>[],
+    this.onLoadExternalSubtitle,
     this.onDisposeAsync,
   });
 
@@ -53,9 +61,9 @@ class VideoPlayerScreen extends StatefulWidget {
   State<VideoPlayerScreen> createState() => _VideoPlayerScreenState();
 }
 
-class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
-  static const int _resumeEndMarginMs = 3000;
-  static const Duration _saveInterval = Duration(seconds: 5);
+class _VideoPlayerScreenState extends State<VideoPlayerScreen>
+    with WidgetsBindingObserver {
+  static const Duration _saveInterval = Duration(seconds: 3);
 
   Player? _player;
   VideoController? _controller;
@@ -63,10 +71,26 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   final List<StreamSubscription<dynamic>> _subs = <StreamSubscription<dynamic>>[];
   Timer? _saveTimer;
 
-  int _savedPositionMs = 0;
-  bool _didResumeSeek = false;
+  int _targetResumeMs = 0;
+  bool _resumeSettled = false;
+  bool _didFallbackSeek = false;
+  bool _didShowResumeNotice = false;
+  bool _userHasSeeked = false;
+  bool _isCompleted = false;
+  int _lastKnownPositionMs = 0;
+  int _lastKnownDurationMs = 0;
+  bool _wasPlaying = false;
   bool _isLandscapeLocked = false;
   String? _error;
+
+  final Map<String, String> _externalMpvTrackIds = <String, String>{};
+  String? _activeExternalSubtitleId;
+  String? _loadingExternalSubtitleId;
+  String? _pendingExternalCandidateId;
+  Set<String> _mpvTrackIdsBeforeAdd = const <String>{};
+  bool _didAutoLoadSubtitle = false;
+  bool _userSelectedSubtitle = false;
+  int _externalLoadSeq = 0;
 
   VideoPlayerPreferences _prefs = const VideoPlayerPreferences();
   ProVideoPlaybackState _playbackState = const ProVideoPlaybackState(
@@ -84,12 +108,23 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (_isMobilePlatform) {
       unawaited(
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
       );
     }
     _initPlayer();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      unawaited(_persistProgress());
+    }
   }
 
   Future<void> _setWakelock(bool enable) async {
@@ -102,8 +137,24 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     } catch (_) {}
   }
 
+  static const String _externalTrackPrefix = 'ext:';
+
   void _syncPlaybackState(Player player) {
     if (!mounted) return;
+    final rawSubTracks = player.state.tracks.subtitle;
+    final pendingCandidateId = _pendingExternalCandidateId;
+    if (pendingCandidateId != null) {
+      for (final t in rawSubTracks) {
+        if (t.id == 'auto' || t.id == 'no' || t.uri) continue;
+        if (!_mpvTrackIdsBeforeAdd.contains(t.id) &&
+            !_externalMpvTrackIds.values.contains(t.id)) {
+          _externalMpvTrackIds[pendingCandidateId] = t.id;
+          _pendingExternalCandidateId = null;
+          break;
+        }
+      }
+    }
+
     final audioTracks = player.state.tracks.audio
         .where((t) => t.id != 'auto' && t.id != 'no')
         .map(
@@ -113,8 +164,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
           ),
         )
         .toList();
-    final subtitleTracks = player.state.tracks.subtitle
-        .where((t) => t.id != 'auto' && t.id != 'no')
+    final externalMpvIds = _externalMpvTrackIds.values.toSet();
+    final embeddedSubtitleTracks = rawSubTracks
+        .where(
+          (t) =>
+              t.id != 'auto' &&
+              t.id != 'no' &&
+              !t.uri &&
+              !externalMpvIds.contains(t.id),
+        )
         .map(
           (t) => ProVideoTrackOption(
             id: t.id,
@@ -122,7 +180,25 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
           ),
         )
         .toList();
-    final activeSubId = player.state.track.subtitle.id;
+    final externalSubtitleOptions = widget.externalSubtitles
+        .map(
+          (c) => ProVideoTrackOption(
+            id: '$_externalTrackPrefix${c.id}',
+            label: c.label,
+          ),
+        )
+        .toList();
+    final rawActiveSubId = player.state.track.subtitle.id;
+    final String? activeSubtitleId;
+    if (_activeExternalSubtitleId != null) {
+      activeSubtitleId = '$_externalTrackPrefix$_activeExternalSubtitleId';
+    } else if (rawActiveSubId == 'no' ||
+        rawActiveSubId == 'auto' ||
+        externalMpvIds.contains(rawActiveSubId)) {
+      activeSubtitleId = null;
+    } else {
+      activeSubtitleId = rawActiveSubId;
+    }
     setState(() {
       _playbackState = ProVideoPlaybackState(
         playing: player.state.playing,
@@ -134,11 +210,130 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         speed: player.state.rate,
         audioTracks: audioTracks,
         activeAudioId: player.state.track.audio.id,
-        subtitleTracks: subtitleTracks,
-        activeSubtitleId:
-            (activeSubId == 'no' || activeSubId == 'auto') ? null : activeSubId,
+        subtitleTracks: [
+          ...embeddedSubtitleTracks,
+          ...externalSubtitleOptions,
+        ],
+        activeSubtitleId: activeSubtitleId,
+        loadingSubtitleId: _loadingExternalSubtitleId != null
+            ? '$_externalTrackPrefix$_loadingExternalSubtitleId'
+            : null,
       );
     });
+  }
+
+  Future<void> _selectExternalSubtitle(
+    ExternalSubtitleCandidate candidate, {
+    required bool userInitiated,
+  }) async {
+    final player = _player;
+    if (player == null || !mounted) return;
+    if (userInitiated) {
+      _userSelectedSubtitle = true;
+    } else if (_userSelectedSubtitle) {
+      return;
+    }
+
+    final seq = ++_externalLoadSeq;
+    _pendingExternalCandidateId = null;
+
+    final existingMpvId = _externalMpvTrackIds[candidate.id];
+    if (existingMpvId != null) {
+      final existingTrack = player.state.tracks.subtitle
+          .where((t) => t.id == existingMpvId)
+          .firstOrNull;
+      if (existingTrack != null) {
+        if (!mounted || seq != _externalLoadSeq) return;
+        setState(() {
+          _activeExternalSubtitleId = candidate.id;
+          _loadingExternalSubtitleId = null;
+        });
+        await player.setSubtitleTrack(existingTrack);
+        if (mounted) _syncPlaybackState(player);
+        return;
+      } else {
+        _externalMpvTrackIds.remove(candidate.id);
+      }
+    }
+
+    setState(() {
+      _loadingExternalSubtitleId = candidate.id;
+    });
+    _syncPlaybackState(player);
+
+    String? localPath;
+    try {
+      final loader = widget.onLoadExternalSubtitle;
+      localPath = loader != null
+          ? await loader(candidate)
+          : candidate.localPath;
+    } catch (e) {
+      debugPrint('[VideoPlayer] external subtitle load failed: $e');
+      localPath = null;
+    }
+
+    if (!mounted ||
+        seq != _externalLoadSeq ||
+        (!userInitiated && _userSelectedSubtitle)) {
+      return;
+    }
+
+    if (localPath == null || localPath.isEmpty || !File(localPath).existsSync()) {
+      setState(() {
+        if (_loadingExternalSubtitleId == candidate.id) {
+          _loadingExternalSubtitleId = null;
+        }
+      });
+      _syncPlaybackState(player);
+      if (userInitiated && mounted) {
+        final settings = context.read<AppSettingsProvider>();
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            content: Text(settings.t('video_pro_subtitle_load_failed')),
+          ),
+        );
+      }
+      return;
+    }
+
+    try {
+      _mpvTrackIdsBeforeAdd =
+          player.state.tracks.subtitle.map((t) => t.id).toSet();
+      _pendingExternalCandidateId = candidate.id;
+      await player.setSubtitleTrack(
+        SubtitleTrack.uri(
+          Uri.file(localPath).toString(),
+          title: candidate.label,
+          language: candidate.languageCode,
+        ),
+      );
+      if (!mounted || seq != _externalLoadSeq) return;
+      setState(() {
+        _activeExternalSubtitleId = candidate.id;
+        _loadingExternalSubtitleId = null;
+      });
+      _syncPlaybackState(player);
+    } catch (e) {
+      _pendingExternalCandidateId = null;
+      debugPrint('[VideoPlayer] setSubtitleTrack failed: $e');
+      if (!mounted || seq != _externalLoadSeq) return;
+      setState(() {
+        if (_loadingExternalSubtitleId == candidate.id) {
+          _loadingExternalSubtitleId = null;
+        }
+      });
+      _syncPlaybackState(player);
+      if (userInitiated && mounted) {
+        final settings = context.read<AppSettingsProvider>();
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            content: Text(settings.t('video_pro_subtitle_load_failed')),
+          ),
+        );
+      }
+    }
   }
 
   String _trackLabel(String? title, String? language, String id) {
@@ -159,7 +354,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       );
       final savedPrefs = await widget.progressDb.getVideoPlayerPreferences();
       if (!mounted) return;
-      _savedPositionMs = saved?.positionInt ?? 0;
+      _targetResumeMs = saved == null
+          ? 0
+          : resolveResumePositionMs(
+              savedPositionMs: saved.positionInt,
+              savedDurationMs: saved.totalInt,
+            );
+      _resumeSettled = _targetResumeMs == 0;
       _prefs = savedPrefs;
 
       MediaKit.ensureInitialized();
@@ -172,14 +373,22 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       _subs
         ..add(
           player.stream.duration.listen((duration) {
-            if (!_didResumeSeek && duration > Duration.zero) {
-              _didResumeSeek = true;
-              if (_savedPositionMs > 0 &&
-                  _savedPositionMs <
-                      duration.inMilliseconds - _resumeEndMarginMs) {
-                unawaited(
-                  player.seek(Duration(milliseconds: _savedPositionMs)),
-                );
+            if (duration > Duration.zero) {
+              _lastKnownDurationMs = duration.inMilliseconds;
+              if (_targetResumeMs > 0 &&
+                  !_resumeSettled &&
+                  _targetResumeMs >=
+                      duration.inMilliseconds - kVideoResumeEndMarginMs) {
+                _resumeSettled = true;
+              }
+              if (!_didAutoLoadSubtitle) {
+                _didAutoLoadSubtitle = true;
+                final best = widget.externalSubtitles
+                    .where((c) => c.shouldAutoSelect)
+                    .firstOrNull;
+                if (best != null && !_userSelectedSubtitle) {
+                  unawaited(_selectExternalSubtitle(best, userInitiated: false));
+                }
               }
             }
             _syncPlaybackState(player);
@@ -187,12 +396,50 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         )
         ..add(
           player.stream.playing.listen((playing) {
+            if (_wasPlaying && !playing) {
+              unawaited(_persistProgress());
+            }
+            _wasPlaying = playing;
             unawaited(_setWakelock(playing));
             _syncPlaybackState(player);
           }),
         )
+        ..add(
+          player.stream.completed.listen((completed) {
+            _isCompleted = completed;
+            if (completed) {
+              unawaited(_persistProgress(completedOverride: true));
+            }
+          }),
+        )
         ..add(player.stream.buffering.listen((_) => _syncPlaybackState(player)))
-        ..add(player.stream.position.listen((_) => _syncPlaybackState(player)))
+        ..add(
+          player.stream.position.listen((position) {
+            final posMs = position.inMilliseconds;
+            if (posMs > 0 || _userHasSeeked) {
+              _lastKnownPositionMs = posMs;
+            }
+            if (_targetResumeMs > 0 && !_resumeSettled) {
+              if ((posMs - _targetResumeMs).abs() <=
+                  kVideoResumeSeekToleranceMs) {
+                _resumeSettled = true;
+                _showResumeNoticeIfNeeded(player);
+              } else if (!_didFallbackSeek &&
+                  _lastKnownDurationMs > 0 &&
+                  posMs > 0 &&
+                  shouldApplyFallbackSeek(
+                    targetResumeMs: _targetResumeMs,
+                    currentPositionMs: posMs,
+                    durationMs: _lastKnownDurationMs,
+                    userHasSeeked: _userHasSeeked,
+                  )) {
+                _didFallbackSeek = true;
+                unawaited(player.seek(Duration(milliseconds: _targetResumeMs)));
+              }
+            }
+            _syncPlaybackState(player);
+          }),
+        )
         ..add(player.stream.buffer.listen((_) => _syncPlaybackState(player)))
         ..add(player.stream.volume.listen((_) => _syncPlaybackState(player)))
         ..add(player.stream.rate.listen((_) => _syncPlaybackState(player)))
@@ -209,7 +456,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
           }),
         );
 
-      await player.open(Media(widget.mediaUri));
+      await player.open(
+        Media(
+          widget.mediaUri,
+          start: _targetResumeMs > 0
+              ? Duration(milliseconds: _targetResumeMs)
+              : null,
+        ),
+      );
       if (!mounted) {
         await player.dispose();
         return;
@@ -347,18 +601,81 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     return uri;
   }
 
-  Future<void> _persistProgress() async {
+  void _showResumeNoticeIfNeeded(Player player) {
+    if (_targetResumeMs < kVideoResumeMinToastMs ||
+        _didShowResumeNotice ||
+        !mounted) {
+      return;
+    }
+    _didShowResumeNotice = true;
+    final settings = context.read<AppSettingsProvider>();
+    final formatted =
+        formatVideoDuration(Duration(milliseconds: _targetResumeMs));
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 3),
+        content: Text(
+          settings.t('video_pro_resumed_from', {'position': formatted}),
+        ),
+        action: SnackBarAction(
+          label: settings.t('video_pro_start_over'),
+          onPressed: () {
+            _userHasSeeked = true;
+            _resumeSettled = true;
+            _isCompleted = false;
+            _lastKnownPositionMs = 0;
+            unawaited(player.seek(Duration.zero));
+            unawaited(_persistProgress(positionOverrideMs: 0));
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _handleBack() async {
+    await _persistProgress();
+    if (!mounted) return;
+    await Navigator.of(context).maybePop();
+  }
+
+  Future<void> _persistProgress({
+    int? positionOverrideMs,
+    bool completedOverride = false,
+  }) async {
     final player = _player;
-    if (player == null) return;
-    final durationMs = player.state.duration.inMilliseconds;
+    final durationMs = (player != null && player.state.duration.inMilliseconds > 0)
+        ? player.state.duration.inMilliseconds
+        : _lastKnownDurationMs;
     if (durationMs <= 0) return;
-    final positionMs =
-        player.state.position.inMilliseconds.clamp(0, durationMs);
+
+    final rawPositionMs = positionOverrideMs ??
+        ((player != null && player.state.position.inMilliseconds > 0)
+            ? player.state.position.inMilliseconds
+            : _lastKnownPositionMs);
+
+    final completed = completedOverride || _isCompleted;
+    if (!completed &&
+        !shouldPersistPlaybackPosition(
+          positionMs: rawPositionMs,
+          durationMs: durationMs,
+          pendingResumeMs: _targetResumeMs,
+          resumeSettled: _resumeSettled,
+          userHasSeeked: _userHasSeeked,
+        )) {
+      return;
+    }
+
+    final persistedMs = computePersistedPositionMs(
+      positionMs: rawPositionMs,
+      durationMs: durationMs,
+      completed: completed,
+    );
     final progress = ReadingProgress.compute(
       chatId: widget.chatId,
       messageId: widget.entry.messageId,
       kind: ViewerKind.video,
-      positionInt: positionMs,
+      positionInt: persistedMs,
       totalInt: durationMs,
     );
     await widget.progressDb.upsertReadingProgress(progress);
@@ -390,6 +707,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _saveTimer?.cancel();
     for (final sub in _subs) {
       unawaited(sub.cancel());
@@ -401,23 +719,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     }
     final player = _player;
     final onDisposeAsync = widget.onDisposeAsync;
+    unawaited(_persistProgress());
     if (player != null) {
-      final durationMs = player.state.duration.inMilliseconds;
-      if (durationMs > 0) {
-        final positionMs =
-            player.state.position.inMilliseconds.clamp(0, durationMs);
-        unawaited(
-          widget.progressDb.upsertReadingProgress(
-            ReadingProgress.compute(
-              chatId: widget.chatId,
-              messageId: widget.entry.messageId,
-              kind: ViewerKind.video,
-              positionInt: positionMs,
-              totalInt: durationMs,
-            ),
-          ),
-        );
-      }
       final disposeFuture = player.dispose();
       if (onDisposeAsync != null) {
         unawaited(disposeFuture.whenComplete(onDisposeAsync));
@@ -502,7 +805,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
     final controller = _controller;
     final player = _player;
-    return Scaffold(
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) {
+          unawaited(_persistProgress());
+        }
+      },
+      child: Scaffold(
       backgroundColor: Colors.black,
       body: controller == null || player == null
           ? const Center(
@@ -517,6 +826,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                     controller: controller,
                     controls: NoVideoControls,
                     fit: _prefs.fitMode.boxFit,
+                    subtitleViewConfiguration:
+                        buildVideoSubtitleViewConfiguration(_prefs),
                   ),
                 ),
                 ProVideoControlsOverlay(
@@ -524,9 +835,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                   isEncrypted: widget.entry.isEncrypted,
                   state: _playbackState,
                   preferences: _prefs,
-                  onBack: () => Navigator.of(context).maybePop(),
+                  onBack: () => unawaited(_handleBack()),
                   onTogglePlay: () => unawaited(player.playOrPause()),
-                  onSeek: (target) => unawaited(player.seek(target)),
+                  onSeek: (target) {
+                    _userHasSeeked = true;
+                    _resumeSettled = true;
+                    _isCompleted = false;
+                    _lastKnownPositionMs = target.inMilliseconds;
+                    unawaited(player.seek(target));
+                    unawaited(
+                      _persistProgress(positionOverrideMs: target.inMilliseconds),
+                    );
+                  },
                   onVolumeChange: (vol) => unawaited(player.setVolume(vol)),
                   onSpeedChange: (speed) => unawaited(player.setRate(speed)),
                   onPreferencesChanged: _updatePreferences,
@@ -540,20 +860,53 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                   },
                   onSelectSubtitleTrack: (id) {
                     if (id == null) {
+                      _userSelectedSubtitle = true;
+                      _externalLoadSeq++;
+                      _pendingExternalCandidateId = null;
+                      setState(() {
+                        _activeExternalSubtitleId = null;
+                        _loadingExternalSubtitleId = null;
+                      });
                       unawaited(player.setSubtitleTrack(SubtitleTrack.no()));
+                      _syncPlaybackState(player);
+                      return;
+                    }
+                    if (id.startsWith(_externalTrackPrefix)) {
+                      final candidateId =
+                          id.substring(_externalTrackPrefix.length);
+                      final candidate = widget.externalSubtitles
+                          .where((c) => c.id == candidateId)
+                          .firstOrNull;
+                      if (candidate != null) {
+                        unawaited(
+                          _selectExternalSubtitle(
+                            candidate,
+                            userInitiated: true,
+                          ),
+                        );
+                      }
                       return;
                     }
                     final match = player.state.tracks.subtitle
                         .where((t) => t.id == id)
                         .firstOrNull;
                     if (match != null) {
+                      _userSelectedSubtitle = true;
+                      _externalLoadSeq++;
+                      _pendingExternalCandidateId = null;
+                      setState(() {
+                        _activeExternalSubtitleId = null;
+                        _loadingExternalSubtitleId = null;
+                      });
                       unawaited(player.setSubtitleTrack(match));
+                      _syncPlaybackState(player);
                     }
                   },
                   onToggleOrientation: _toggleOrientation,
                 ),
               ],
             ),
+      ),
     );
   }
 }

@@ -1,0 +1,280 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:televault/models/reading_progress.dart';
+import 'package:televault/services/index_db.dart';
+import 'package:televault/utils/file_viewer_kind.dart';
+import 'package:televault/utils/video_playback_resume.dart';
+
+void main() {
+  group('resolveResumePositionMs', () {
+    test('returns saved position when mid-video', () {
+      expect(
+        resolveResumePositionMs(
+          savedPositionMs: 42000,
+          savedDurationMs: 120000,
+        ),
+        42000,
+      );
+    });
+
+    test('returns 0 when saved position is non-positive', () {
+      expect(
+        resolveResumePositionMs(savedPositionMs: 0, savedDurationMs: 120000),
+        0,
+      );
+      expect(
+        resolveResumePositionMs(savedPositionMs: -500, savedDurationMs: 120000),
+        0,
+      );
+    });
+
+    test('returns 0 when video is within trailing end margin', () {
+      expect(
+        resolveResumePositionMs(
+          savedPositionMs: 117000,
+          savedDurationMs: 120000,
+        ),
+        0,
+      );
+      expect(
+        resolveResumePositionMs(
+          savedPositionMs: 120000,
+          savedDurationMs: 120000,
+        ),
+        0,
+      );
+    });
+
+    test('keeps saved position when saved duration is unknown (0)', () {
+      expect(
+        resolveResumePositionMs(savedPositionMs: 30000, savedDurationMs: 0),
+        30000,
+      );
+    });
+  });
+
+  group('shouldApplyFallbackSeek', () {
+    test('triggers when start did not land within tolerance and user has not seeked', () {
+      expect(
+        shouldApplyFallbackSeek(
+          targetResumeMs: 60000,
+          currentPositionMs: 500,
+          durationMs: 180000,
+          userHasSeeked: false,
+        ),
+        isTrue,
+      );
+    });
+
+    test('does not trigger when already within tolerance', () {
+      expect(
+        shouldApplyFallbackSeek(
+          targetResumeMs: 60000,
+          currentPositionMs: 59000,
+          durationMs: 180000,
+          userHasSeeked: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('does not trigger after user manually seeks', () {
+      expect(
+        shouldApplyFallbackSeek(
+          targetResumeMs: 60000,
+          currentPositionMs: 1000,
+          durationMs: 180000,
+          userHasSeeked: true,
+        ),
+        isFalse,
+      );
+    });
+
+    test('does not trigger when target is near end or duration is 0', () {
+      expect(
+        shouldApplyFallbackSeek(
+          targetResumeMs: 178000,
+          currentPositionMs: 500,
+          durationMs: 180000,
+          userHasSeeked: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldApplyFallbackSeek(
+          targetResumeMs: 60000,
+          currentPositionMs: 500,
+          durationMs: 0,
+          userHasSeeked: false,
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  group('shouldPersistPlaybackPosition', () {
+    test('returns false when duration is unknown', () {
+      expect(
+        shouldPersistPlaybackPosition(
+          positionMs: 10000,
+          durationMs: 0,
+          pendingResumeMs: 0,
+          resumeSettled: true,
+          userHasSeeked: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('blocks clobbering saved progress with early 0..1499ms before resume settles', () {
+      expect(
+        shouldPersistPlaybackPosition(
+          positionMs: 0,
+          durationMs: 120000,
+          pendingResumeMs: 45000,
+          resumeSettled: false,
+          userHasSeeked: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldPersistPlaybackPosition(
+          positionMs: 1499,
+          durationMs: 120000,
+          pendingResumeMs: 45000,
+          resumeSettled: false,
+          userHasSeeked: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('allows saving 0 once resume is settled or user explicitly seeked to 0', () {
+      expect(
+        shouldPersistPlaybackPosition(
+          positionMs: 0,
+          durationMs: 120000,
+          pendingResumeMs: 45000,
+          resumeSettled: true,
+          userHasSeeked: false,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldPersistPlaybackPosition(
+          positionMs: 0,
+          durationMs: 120000,
+          pendingResumeMs: 45000,
+          resumeSettled: false,
+          userHasSeeked: true,
+        ),
+        isTrue,
+      );
+    });
+  });
+
+  group('computePersistedPositionMs', () {
+    test('clamps to [0, durationMs] and snaps near-end / completed to durationMs', () {
+      expect(
+        computePersistedPositionMs(positionMs: -100, durationMs: 60000),
+        0,
+      );
+      expect(
+        computePersistedPositionMs(positionMs: 32500, durationMs: 60000),
+        32500,
+      );
+      expect(
+        computePersistedPositionMs(positionMs: 57500, durationMs: 60000),
+        60000,
+      );
+      expect(
+        computePersistedPositionMs(
+          positionMs: 12000,
+          durationMs: 60000,
+          completed: true,
+        ),
+        60000,
+      );
+      expect(
+        computePersistedPositionMs(positionMs: 10000, durationMs: 0),
+        0,
+      );
+    });
+  });
+
+  group('IndexDb reading_progress round-trip', () {
+    late Directory tempDir;
+    late IndexDb db;
+
+    setUpAll(() {
+      sqfliteFfiInit();
+    });
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('televault_resume_db_');
+      db = await IndexDb.open(
+        databaseFactoryFfi,
+        p.join(tempDir.path, 'account.db'),
+      );
+    });
+
+    tearDown(() async {
+      await db.close();
+      if (tempDir.existsSync()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('persists mid-video position and resets to 0 after completion', () async {
+      final mid = ReadingProgress.compute(
+        chatId: -1001,
+        messageId: 42,
+        kind: ViewerKind.video,
+        positionInt: computePersistedPositionMs(
+          positionMs: 85000,
+          durationMs: 180000,
+        ),
+        totalInt: 180000,
+      );
+      await db.upsertReadingProgress(mid);
+
+      final loadedMid = await db.getReadingProgress(-1001, 42);
+      expect(loadedMid, isNotNull);
+      expect(
+        resolveResumePositionMs(
+          savedPositionMs: loadedMid!.positionInt,
+          savedDurationMs: loadedMid.totalInt,
+        ),
+        85000,
+      );
+
+      final done = ReadingProgress.compute(
+        chatId: -1001,
+        messageId: 42,
+        kind: ViewerKind.video,
+        positionInt: computePersistedPositionMs(
+          positionMs: 10000,
+          durationMs: 180000,
+          completed: true,
+        ),
+        totalInt: 180000,
+      );
+      await db.upsertReadingProgress(done);
+
+      final loadedDone = await db.getReadingProgress(-1001, 42);
+      expect(loadedDone, isNotNull);
+      expect(loadedDone!.positionInt, 180000);
+      expect(loadedDone.progressFraction, 1.0);
+      expect(
+        resolveResumePositionMs(
+          savedPositionMs: loadedDone.positionInt,
+          savedDurationMs: loadedDone.totalInt,
+        ),
+        0,
+      );
+    });
+  });
+}

@@ -25,6 +25,53 @@ enum VideoFitMode {
   }
 }
 
+/// Cinema-oriented subtitle font presets persisted in [VideoPlayerPreferences].
+enum VideoSubtitleFont {
+  system('system', 'Mặc định', 'System', null),
+  roboto('roboto', 'Roboto', 'Roboto', 'Roboto'),
+  notoSans('noto_sans', 'Noto Sans', 'Noto Sans', 'Noto Sans'),
+  beVietnamPro(
+    'be_vietnam_pro',
+    'Be Vietnam Pro',
+    'Be Vietnam Pro',
+    'Be Vietnam Pro',
+  ),
+  barlowCondensed(
+    'barlow_condensed',
+    'Barlow Condensed',
+    'Barlow Condensed',
+    'Barlow Condensed',
+  ),
+  merriweather(
+    'merriweather',
+    'Merriweather',
+    'Merriweather',
+    'Merriweather',
+  );
+
+  const VideoSubtitleFont(
+    this.storageKey,
+    this.labelVi,
+    this.labelEn,
+    this.fallbackFamily,
+  );
+
+  final String storageKey;
+  final String labelVi;
+  final String labelEn;
+  final String? fallbackFamily;
+
+  static VideoSubtitleFont fromStorageKey(
+    String? raw, {
+    VideoSubtitleFont fallback = VideoSubtitleFont.system,
+  }) {
+    for (final value in VideoSubtitleFont.values) {
+      if (value.storageKey == raw) return value;
+    }
+    return fallback;
+  }
+}
+
 /// Configurable action for long-press (hold) on the video surface.
 enum VideoHoldGestureAction {
   togglePlayPause('toggle_play_pause'),
@@ -123,6 +170,8 @@ class VideoPlayerPreferences {
     this.seekStepSeconds = 10,
     this.playbackSpeed = 1.0,
     this.fitMode = VideoFitMode.contain,
+    this.subtitleFont = VideoSubtitleFont.system,
+    this.subtitleFontSize = defaultSubtitleFontSize,
     bool? brightnessGesture,
     bool? volumeGesture,
     bool? seekGesture,
@@ -144,6 +193,16 @@ class VideoPlayerPreferences {
   ];
   static const double minSpeed = 0.5;
   static const double maxSpeed = 2.0;
+  static const double defaultSubtitleFontSize = 32.0;
+  static const double minSubtitleFontSize = 20.0;
+  static const double maxSubtitleFontSize = 64.0;
+  static const List<double> allowedSubtitleFontSizes = <double>[
+    24.0,
+    32.0,
+    40.0,
+    48.0,
+    56.0,
+  ];
 
   final VideoHoldGestureAction holdAction;
   final VideoDoubleTapAction doubleTapAction;
@@ -153,6 +212,8 @@ class VideoPlayerPreferences {
   final int seekStepSeconds;
   final double playbackSpeed;
   final VideoFitMode fitMode;
+  final VideoSubtitleFont subtitleFont;
+  final double subtitleFontSize;
 
   final bool? _legacyBrightness;
   final bool? _legacyVolume;
@@ -222,12 +283,18 @@ class VideoPlayerPreferences {
     int? seekStepSeconds,
     double? playbackSpeed,
     VideoFitMode? fitMode,
+    VideoSubtitleFont? subtitleFont,
+    double? subtitleFontSize,
   }) {
     final nextStep = seekStepSeconds ?? this.seekStepSeconds;
     final rawSpeed = playbackSpeed ?? this.playbackSpeed;
     final nextSpeed = rawSpeed.isFinite
         ? rawSpeed.clamp(minSpeed, maxSpeed).toDouble()
         : this.playbackSpeed;
+    final rawSubSize = subtitleFontSize ?? this.subtitleFontSize;
+    final nextSubSize = rawSubSize.isFinite
+        ? rawSubSize.clamp(minSubtitleFontSize, maxSubtitleFontSize).toDouble()
+        : this.subtitleFontSize;
     final nextLeft = leftSwipeAction ??
         (brightnessGesture != null
             ? (brightnessGesture
@@ -262,6 +329,8 @@ class VideoPlayerPreferences {
           allowedSeekSteps.contains(nextStep) ? nextStep : 10,
       playbackSpeed: nextSpeed,
       fitMode: fitMode ?? this.fitMode,
+      subtitleFont: subtitleFont ?? this.subtitleFont,
+      subtitleFontSize: nextSubSize,
     );
   }
 
@@ -274,6 +343,8 @@ class VideoPlayerPreferences {
         'seekStepSeconds': seekStepSeconds,
         'playbackSpeed': playbackSpeed,
         'fitMode': fitMode.storageKey,
+        'subtitleFont': subtitleFont.storageKey,
+        'subtitleFontSize': subtitleFontSize,
       };
 
   factory VideoPlayerPreferences.fromJson(Map<String, dynamic> json) {
@@ -325,6 +396,12 @@ class VideoPlayerPreferences {
             ? VideoHorizontalSwipeAction.seek
             : VideoHorizontalSwipeAction.off);
 
+    final rawSubSize =
+        (json['subtitleFontSize'] as num?)?.toDouble() ?? defaultSubtitleFontSize;
+    final subSize = rawSubSize.isFinite
+        ? rawSubSize.clamp(minSubtitleFontSize, maxSubtitleFontSize).toDouble()
+        : defaultSubtitleFontSize;
+
     return VideoPlayerPreferences(
       holdAction: hold,
       doubleTapAction: doubleTap,
@@ -334,6 +411,10 @@ class VideoPlayerPreferences {
       seekStepSeconds: step,
       playbackSpeed: speed,
       fitMode: VideoFitMode.fromStorageKey(json['fitMode'] as String?),
+      subtitleFont: VideoSubtitleFont.fromStorageKey(
+        json['subtitleFont'] as String?,
+      ),
+      subtitleFontSize: subSize,
     );
   }
 
@@ -349,7 +430,9 @@ class VideoPlayerPreferences {
                 effectiveHorizontalSwipeAction &&
             other.seekStepSeconds == seekStepSeconds &&
             other.playbackSpeed == playbackSpeed &&
-            other.fitMode == fitMode);
+            other.fitMode == fitMode &&
+            other.subtitleFont == subtitleFont &&
+            other.subtitleFontSize == subtitleFontSize);
   }
 
   @override
@@ -362,5 +445,7 @@ class VideoPlayerPreferences {
         seekStepSeconds,
         playbackSpeed,
         fitMode,
+        subtitleFont,
+        subtitleFontSize,
       );
 }

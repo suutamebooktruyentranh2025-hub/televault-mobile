@@ -5,6 +5,8 @@ import 'package:provider/provider.dart';
 
 import '../../models/video_player_preferences.dart';
 import '../../providers/app_settings_provider.dart';
+import '../../settings/app_settings.dart';
+import '../../utils/video_subtitle_style.dart';
 import '../app_ui_components.dart';
 
 /// Selectable audio or subtitle track exposed by the underlying player.
@@ -32,6 +34,7 @@ class ProVideoPlaybackState {
     this.activeAudioId,
     this.subtitleTracks = const <ProVideoTrackOption>[],
     this.activeSubtitleId,
+    this.loadingSubtitleId,
   });
 
   final bool playing;
@@ -45,6 +48,7 @@ class ProVideoPlaybackState {
   final String? activeAudioId;
   final List<ProVideoTrackOption> subtitleTracks;
   final String? activeSubtitleId;
+  final String? loadingSubtitleId;
 }
 
 /// Formats a [Duration] as `mm:ss` or `hh:mm:ss`.
@@ -1305,13 +1309,27 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
     required String label,
     required bool selected,
     required VoidCallback onSelected,
+    bool loading = false,
   }) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final brightness = theme.brightness;
     return ChoiceChip(
       key: key,
-      label: Text(label),
+      label: loading
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(strokeWidth: 1.8),
+                ),
+                const SizedBox(width: 6),
+                Text(label),
+              ],
+            )
+          : Text(label),
       selected: selected,
       showCheckmark: false,
       visualDensity: VisualDensity.compact,
@@ -1335,7 +1353,8 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final s = context.watch<AppSettingsProvider>().labels;
+    final settings = context.watch<AppSettingsProvider>();
+    final s = settings.labels;
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final landscape =
@@ -1560,6 +1579,7 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
           children: [
             _buildChoiceChip(
               context,
+              key: const ValueKey('video-subtitle-chip-off'),
               label: s['video_pro_subtitle_off']!,
               selected: widget.state.activeSubtitleId == null,
               onSelected: () {
@@ -1570,8 +1590,10 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
             for (final track in widget.state.subtitleTracks)
               _buildChoiceChip(
                 context,
+                key: ValueKey('video-subtitle-chip-${track.id}'),
                 label: track.label,
                 selected: widget.state.activeSubtitleId == track.id,
+                loading: widget.state.loadingSubtitleId == track.id,
                 onSelected: () {
                   widget.onSelectSubtitleTrack(track.id);
                   Navigator.of(context).pop();
@@ -1580,6 +1602,71 @@ class _ProSettingsSheetState extends State<_ProSettingsSheet> {
           ],
         ),
       ],
+      const SizedBox(height: 14),
+      _SectionLabel(s['video_pro_section_subtitle_font']!),
+      const SizedBox(height: 8),
+      Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          for (final font in VideoSubtitleFont.values)
+            _buildChoiceChip(
+              context,
+              key: ValueKey('video-sub-font-${font.storageKey}'),
+              label: font == VideoSubtitleFont.system
+                  ? s['video_pro_subtitle_font_system']!
+                  : (settings.locale == AppLocale.vi
+                      ? font.labelVi
+                      : font.labelEn),
+              selected: _prefs.subtitleFont == font,
+              onSelected: () => _update(_prefs.copyWith(subtitleFont: font)),
+            ),
+        ],
+      ),
+      const SizedBox(height: 14),
+      _SectionLabel(s['video_pro_section_subtitle_size']!),
+      const SizedBox(height: 8),
+      Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          for (final size in VideoPlayerPreferences.allowedSubtitleFontSizes)
+            _buildChoiceChip(
+              context,
+              key: ValueKey('video-sub-size-${size.round()}'),
+              label: switch (size.round()) {
+                24 => s['video_pro_subtitle_size_small']!,
+                32 => s['video_pro_subtitle_size_medium']!,
+                40 => s['video_pro_subtitle_size_large']!,
+                48 => s['video_pro_subtitle_size_xl']!,
+                56 => s['video_pro_subtitle_size_xxl']!,
+                _ => '${size.round()}px',
+              },
+              selected: (_prefs.subtitleFontSize - size).abs() < 0.5,
+              onSelected: () =>
+                  _update(_prefs.copyWith(subtitleFontSize: size)),
+            ),
+        ],
+      ),
+      const SizedBox(height: 10),
+      Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.85),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        alignment: Alignment.center,
+        child: Text(
+          s['video_pro_subtitle_preview']!,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.center,
+          style: buildVideoSubtitleTextStyle(
+            font: _prefs.subtitleFont,
+            fontSize: (_prefs.subtitleFontSize * 0.45).clamp(12.0, 26.0),
+          ),
+        ),
+      ),
     ];
 
     Widget pane(List<Widget> children) => SingleChildScrollView(

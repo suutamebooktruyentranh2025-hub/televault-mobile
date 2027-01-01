@@ -30,6 +30,7 @@ import '../services/file_intake.dart';
 import '../services/index_db.dart';
 import '../services/offline_download_service.dart';
 import '../services/offline_thumbnail_service.dart';
+import '../services/readers/external_subtitle_loader.dart';
 import '../services/shared_vault_manager.dart';
 import '../services/telegram/channel_service.dart';
 import '../services/telegram/video_source.dart';
@@ -46,6 +47,7 @@ import '../utils/entry_name.dart';
 import '../utils/file_viewer_kind.dart';
 import '../utils/random_filename.dart';
 import '../utils/trash.dart';
+import '../utils/video_subtitle_discovery.dart';
 import '../widgets/app_ui_components.dart';
 import '../widgets/app_update_banner.dart';
 import '../widgets/app_update_modal.dart';
@@ -1153,6 +1155,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     VaultEntry e,
     String localPath, {
     required IndexDb entryDb,
+    VaultService? vault,
     int? chatId,
   }) async {
     final session = context.read<SessionProvider>();
@@ -1181,7 +1184,49 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       entry: e,
       localPath: localPath,
       progressDb: progressDb,
+      vault: vault,
+      entryDb: entryDb,
     );
+  }
+
+  Future<
+      ({
+        List<ExternalSubtitleCandidate> candidates,
+        ExternalSubtitleLoader loader,
+      })> _prepareExternalSubtitles({
+    required int chatId,
+    required VaultEntry entry,
+    VaultService? vault,
+    IndexDb? entryDb,
+  }) async {
+    var vaultEntries = const <VaultEntry>[];
+    if (entryDb != null) {
+      try {
+        vaultEntries = await entryDb.getAll();
+      } catch (e) {
+        debugPrint('[ExternalSub] vault scan failed: $e');
+      }
+    }
+    final offlineRecords = _offlineService.items
+        .map((item) => item.file)
+        .where((file) => file.chatId == chatId)
+        .toList(growable: false);
+    final preferredLanguage = mounted
+        ? context.read<AppSettingsProvider>().locale.name
+        : 'vi';
+    final candidates = discoverExternalSubtitles(
+      videoEntry: entry,
+      vaultEntries: vaultEntries,
+      offlineRecords: offlineRecords,
+      preferredLanguage: preferredLanguage,
+    );
+    final loader = ExternalSubtitleLoader(
+      chatId: chatId,
+      vault: vault,
+      offlineService: _offlineService,
+      tvencKeyService: _tvencKeyService,
+    );
+    return (candidates: candidates, loader: loader);
   }
 
   Future<TvencDerivedFileKey?> _resolveFileKeyForEncryptedFile(
@@ -1213,15 +1258,19 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     required VaultEntry entry,
     required String localPath,
     required IndexDb progressDb,
+    VaultService? vault,
+    IndexDb? entryDb,
     String? displayTitle,
   }) async {
     final settings = context.read<AppSettingsProvider>();
     Uint8List? fileAesKey;
+    ExternalSubtitleLoader? subtitleLoader;
+    EncryptedVideoSession? proxySession;
     try {
       final derived = await _resolveFileKeyForEncryptedFile(localPath);
       if (derived == null || !mounted) return;
       fileAesKey = derived.aesKeyBytes;
-      final proxySession = await EncryptedVideoProxyServer.startSession(
+      proxySession = await EncryptedVideoProxyServer.startSession(
         encryptedFile: File(localPath),
         fileAesKey: fileAesKey,
       );
@@ -1231,18 +1280,41 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         await proxySession.dispose();
         return;
       }
+      final subs = await _prepareExternalSubtitles(
+        chatId: chatId,
+        entry: entry,
+        vault: vault,
+        entryDb: entryDb,
+      );
+      subtitleLoader = subs.loader;
+      if (!mounted) {
+        await subtitleLoader.dispose();
+        await proxySession.dispose();
+        return;
+      }
+      final activeProxy = proxySession;
+      final activeSubLoader = subtitleLoader;
+      proxySession = null;
+      subtitleLoader = null;
       Navigator.push(
         context,
         MaterialPageRoute(
           builder: (_) => VideoPlayerScreen(
             chatId: chatId,
             entry: entry,
-            mediaUri: proxySession.streamUri.toString(),
+            mediaUri: activeProxy.streamUri.toString(),
             localSourcePath: localPath,
             thumbnailService: _offlineThumbService,
             progressDb: progressDb,
             displayTitle: displayTitle ?? entry.displayName,
-            onDisposeAsync: proxySession.dispose,
+            externalSubtitles: subs.candidates,
+            onLoadExternalSubtitle: activeSubLoader.resolveToLocalFile,
+            onDisposeAsync: () async {
+              await Future.wait([
+                activeSubLoader.dispose(),
+                activeProxy.dispose(),
+              ]);
+            },
           ),
         ),
       ).whenComplete(() {
@@ -1251,6 +1323,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         }
       });
     } catch (err) {
+      await subtitleLoader?.dispose();
+      await proxySession?.dispose();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(settings.t('action_failed', {'error': '$err'}))),
@@ -1283,11 +1357,57 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     unawaited(_offlineThumbService.requestThumbnail(file));
   }
 
+  Future<void> _openLocalVideo({
+    required int chatId,
+    required VaultEntry entry,
+    required String localPath,
+    required IndexDb progressDb,
+    VaultService? vault,
+    IndexDb? entryDb,
+    String? displayTitle,
+  }) async {
+    final subs = await _prepareExternalSubtitles(
+      chatId: chatId,
+      entry: entry,
+      vault: vault,
+      entryDb: entryDb,
+    );
+    if (!mounted) {
+      await subs.loader.dispose();
+      return;
+    }
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => VideoPlayerScreen(
+          chatId: chatId,
+          entry: entry,
+          mediaUri: Uri.file(localPath).toString(),
+          localSourcePath: localPath,
+          thumbnailService: _offlineThumbService,
+          progressDb: progressDb,
+          displayTitle: displayTitle ?? entry.displayName,
+          externalSubtitles: subs.candidates,
+          onLoadExternalSubtitle: subs.loader.resolveToLocalFile,
+          onDisposeAsync: subs.loader.dispose,
+        ),
+      ),
+    ).whenComplete(() {
+      if (mounted) {
+        unawaited(
+          _ensureOfflineThumbnailAfterPlayback(chatId, entry.messageId),
+        );
+      }
+    });
+  }
+
   void _navigateToViewer({
     required int chatId,
     required VaultEntry entry,
     required String localPath,
     required IndexDb progressDb,
+    VaultService? vault,
+    IndexDb? entryDb,
     String? displayTitle,
   }) {
     if (entry.isEncrypted) {
@@ -1297,12 +1417,28 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           entry: entry,
           localPath: localPath,
           progressDb: progressDb,
+          vault: vault,
+          entryDb: entryDb,
           displayTitle: displayTitle,
         ),
       );
       return;
     }
     final kind = viewerKindOf(entry.name);
+    if (kind == ViewerKind.video) {
+      unawaited(
+        _openLocalVideo(
+          chatId: chatId,
+          entry: entry,
+          localPath: localPath,
+          progressDb: progressDb,
+          vault: vault,
+          entryDb: entryDb,
+          displayTitle: displayTitle,
+        ),
+      );
+      return;
+    }
     final Widget screen = switch (kind) {
       ViewerKind.comic => CbzReaderScreen(
           chatId: chatId,
@@ -1316,15 +1452,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           localPath: localPath,
           progressDb: progressDb,
         ),
-      ViewerKind.video => VideoPlayerScreen(
-          chatId: chatId,
-          entry: entry,
-          mediaUri: Uri.file(localPath).toString(),
-          localSourcePath: localPath,
-          thumbnailService: _offlineThumbService,
-          progressDb: progressDb,
-          displayTitle: displayTitle ?? entry.displayName,
-        ),
       _ => PreviewScreen(
           entry: entry,
           localPath: localPath,
@@ -1335,13 +1462,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     Navigator.push(context, MaterialPageRoute(builder: (_) => screen)).whenComplete(
       () {
         if (!mounted) return;
-        if (kind == ViewerKind.video) {
-          unawaited(
-            _ensureOfflineThumbnailAfterPlayback(chatId, entry.messageId),
-          );
-        } else {
-          unawaited(_offlineService.refresh());
-        }
+        unawaited(_offlineService.refresh());
       },
     );
   }
@@ -1369,11 +1490,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       localPath: file.offlinePath,
       enc: enc,
     );
+    final matchesActiveVault = session.activeVaultChatId == file.chatId;
     _navigateToViewer(
       chatId: file.chatId,
       entry: entry,
       localPath: file.offlinePath,
       progressDb: session.accountDb,
+      vault: matchesActiveVault ? session.vault : null,
+      entryDb: matchesActiveVault ? session.activeVaultDb : null,
       displayTitle: file.displayName,
     );
   }
@@ -1464,6 +1588,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   ) async {
     TelegramVideoSource? source;
     EncryptedVideoSession? proxy;
+    ExternalSubtitleLoader? subtitleLoader;
     Uint8List? key;
     final revision = _tvencKeyService.sessionRevision;
     int? unlockedAt;
@@ -1473,6 +1598,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     var closed = false;
     void stop() {
       closed = true;
+      unawaited(subtitleLoader?.dispose());
       unawaited(proxy?.dispose());
       unawaited(source?.dispose());
     }
@@ -1571,12 +1697,25 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       key?.fillRange(0, key.length, 0);
       key = null;
       if (!mounted || closed) return null;
+      final subs = await _prepareExternalSubtitles(
+        chatId: vault.chatId,
+        entry: entry,
+        vault: vault,
+        entryDb: entryDb,
+      );
+      subtitleLoader = subs.loader;
+      if (!mounted || closed) return null;
       hideLoading();
       final uri = proxy.streamUri.toString();
       route = MaterialPageRoute<StreamRecovery>(
         builder: (_) => VideoPlayerScreen(
-          chatId: vault.chatId, entry: entry, mediaUri: uri,
-          progressDb: accountDb, streaming: true,
+          chatId: vault.chatId,
+          entry: entry,
+          mediaUri: uri,
+          progressDb: accountDb,
+          streaming: true,
+          externalSubtitles: subs.candidates,
+          onLoadExternalSubtitle: subtitleLoader?.resolveToLocalFile,
         ),
       );
       return await navigator.push(route);
@@ -1602,7 +1741,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       revision.removeListener(onLock);
       _closeStream = null;
       key?.fillRange(0, key.length, 0);
-      await Future.wait([if (proxy != null) proxy.dispose(), if (source != null) source.dispose()]);
+      await Future.wait([
+        if (subtitleLoader != null) subtitleLoader.dispose(),
+        if (proxy != null) proxy.dispose(),
+        if (source != null) source.dispose(),
+      ]);
     }
   }
 
@@ -1658,6 +1801,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           entry: e,
           localPath: offlinePath,
           progressDb: session.accountDb,
+          vault: vault,
+          entryDb: entryDb,
         );
         return;
       }
@@ -1703,6 +1848,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       e,
       localPath,
       entryDb: entryDb,
+      vault: vault,
       chatId: effectiveChatId,
     );
   }
