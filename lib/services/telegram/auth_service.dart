@@ -3,7 +3,15 @@ import 'dart:io';
 
 import 'td_client.dart';
 
-enum AuthState { starting, waitPhone, waitCode, waitPassword, ready, loggedOut }
+enum AuthState {
+  starting,
+  waitPhone,
+  waitCode,
+  waitPassword,
+  waitOtherDeviceConfirmation,
+  ready,
+  loggedOut,
+}
 
 /// Typed exception raised when TDLib rejects the local database encryption key.
 class TdWrongEncryptionKeyException implements Exception {
@@ -90,6 +98,11 @@ class AuthService {
   final _states = StreamController<AuthState>.broadcast();
   Stream<AuthState> get states => _states.stream;
   AuthState current = AuthState.starting;
+
+  final _qrConfirmationLinks = StreamController<String>.broadcast();
+  Stream<String> get qrConfirmationLinks => _qrConfirmationLinks.stream;
+  String? _qrConfirmationLink;
+  String? get qrConfirmationLink => _qrConfirmationLink;
 
   StreamSubscription<Map<String, dynamic>>? _updatesSub;
   _AuthStateWaiter? _activeWaiter;
@@ -290,15 +303,27 @@ class AuthService {
   Future<void> _handleAuthState(Map<String, dynamic> st) async {
     switch (st['@type'] as String) {
       case 'authorizationStateWaitPhoneNumber':
+        _qrConfirmationLink = null;
         _emit(AuthState.waitPhone);
       case 'authorizationStateWaitCode':
+        _qrConfirmationLink = null;
         _emit(AuthState.waitCode);
       case 'authorizationStateWaitPassword':
+        _qrConfirmationLink = null;
         _emit(AuthState.waitPassword);
+      case 'authorizationStateWaitOtherDeviceConfirmation':
+        final link = (st['link'] as String?)?.trim();
+        _qrConfirmationLink = (link != null && link.isNotEmpty) ? link : null;
+        if (_qrConfirmationLink != null && !_qrConfirmationLinks.isClosed) {
+          _qrConfirmationLinks.add(_qrConfirmationLink!);
+        }
+        _emit(AuthState.waitOtherDeviceConfirmation);
       case 'authorizationStateReady':
+        _qrConfirmationLink = null;
         _emit(AuthState.ready);
       case 'authorizationStateClosed':
       case 'authorizationStateLoggingOut':
+        _qrConfirmationLink = null;
         _emit(AuthState.loggedOut);
       case 'authorizationStateWaitTdlibParameters':
       case 'authorizationStateWaitEncryptionKey':
@@ -325,6 +350,30 @@ class AuthService {
     await _td.send({'@type': 'checkAuthenticationPassword', 'password': password});
   }
 
+  /// Requests a QR-code login link from TDLib (used on Android TV).
+  Future<void> requestQrCodeAuthentication({
+    List<int> otherUserIds = const <int>[],
+  }) async {
+    await _requireParams();
+    await _td.send({
+      '@type': 'requestQrCodeAuthentication',
+      'other_user_ids': otherUserIds,
+    });
+  }
+
+  /// Confirms another device's QR login link from an authenticated mobile session.
+  Future<Map<String, dynamic>> confirmQrCodeAuthentication(String link) async {
+    await _requireParams();
+    final trimmed = link.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError('QR confirmation link must not be empty');
+    }
+    return _td.send({
+      '@type': 'confirmQrCodeAuthentication',
+      'link': trimmed,
+    });
+  }
+
   Future<void> logOut() async {
     await _requireParams();
     await _td.send({'@type': 'logOut'});
@@ -339,6 +388,9 @@ class AuthService {
     _updatesSub = null;
     if (!_states.isClosed) {
       await _states.close();
+    }
+    if (!_qrConfirmationLinks.isClosed) {
+      await _qrConfirmationLinks.close();
     }
   }
 }

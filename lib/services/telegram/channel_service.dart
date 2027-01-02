@@ -108,8 +108,33 @@ class ChannelService {
     return chat['id'] as int;
   }
 
+  /// Warms TDLib's given chat list from the server before reading `getChats`.
+  /// Safely stops on 404 (all chats loaded) or unsupported stubs in tests.
+  static Future<void> _warmChatList(
+    TdSender td, {
+    Map<String, dynamic>? chatList,
+    int maxPages = 5,
+  }) async {
+    final targetList = chatList ?? const <String, dynamic>{'@type': 'chatListMain'};
+    for (var i = 0; i < maxPages; i++) {
+      try {
+        await td.send({
+          '@type': 'loadChats',
+          'chat_list': targetList,
+          'limit': 200,
+        });
+      } on TdException catch (e) {
+        if (e.code == 404) break;
+        break;
+      } catch (_) {
+        break;
+      }
+    }
+  }
+
   Future<int?> findVaultChannel() async {
-    final chats = await _td.send({'@type': 'getChats', 'limit': 200});
+    await _warmChatList(_td);
+    final chats = await _td.send({'@type': 'getChats', 'limit': 500});
     for (final chatId in (chats['chat_ids'] as List? ?? const [])) {
       final chat = await _td.send({'@type': 'getChat', 'chat_id': chatId});
       final type = chat['type'] as Map<String, dynamic>?;
@@ -158,6 +183,19 @@ class ChannelService {
     final created = await createVaultChannel();
     await _db.setVaultChatId(created);
     return created;
+  }
+
+  /// Read-only variant for Android TV: resolves an existing primary vault
+  /// without ever creating a new channel on Telegram.
+  Future<int?> findPrimaryVaultChatIdReadOnly() async {
+    final cached = await _db.getVaultChatId();
+    if (cached != null && await _isVaultChat(cached)) return cached;
+    final found = await findVaultChannel();
+    if (found != null) {
+      await _db.setVaultChatId(found);
+      return found;
+    }
+    return null;
   }
 
   VaultEntry? entryFromMessage(Map<String, dynamic> msg) {
@@ -510,12 +548,40 @@ class ChannelService {
     });
   }
 
-  /// Scan chatListMain for all channels with #televault-v1, excluding own vault.
+  /// Scan chatListMain and chatListArchive for all channels with #televault-v1,
+  /// excluding own vault.
   static Future<List<SharedVaultInfo>> findAllVaultChannels(
       TdSender td, int excludeChatId) async {
-    final chats = await td.send({'@type': 'getChats', 'limit': 200});
+    const mainList = <String, dynamic>{'@type': 'chatListMain'};
+    const archiveList = <String, dynamic>{'@type': 'chatListArchive'};
+
+    await _warmChatList(td, chatList: mainList);
+    final chatIds = <int>{};
+    final mainChats = await td.send({
+      '@type': 'getChats',
+      'chat_list': mainList,
+      'limit': 500,
+    });
+    for (final rawId in (mainChats['chat_ids'] as List? ?? const [])) {
+      if (rawId is num) chatIds.add(rawId.toInt());
+    }
+
+    try {
+      await _warmChatList(td, chatList: archiveList, maxPages: 3);
+      final archivedChats = await td.send({
+        '@type': 'getChats',
+        'chat_list': archiveList,
+        'limit': 500,
+      });
+      for (final rawId in (archivedChats['chat_ids'] as List? ?? const [])) {
+        if (rawId is num) chatIds.add(rawId.toInt());
+      }
+    } catch (_) {
+      // Ignore archive errors on unsupported test stubs or TDLib versions.
+    }
+
     final results = <SharedVaultInfo>[];
-    for (final chatId in (chats['chat_ids'] as List? ?? const [])) {
+    for (final chatId in chatIds) {
       if (chatId == excludeChatId) continue;
       try {
         final chat =
@@ -541,7 +607,7 @@ class ChannelService {
           final canWrite = isWritableSupergroupStatus(status);
           final isOwner = isCreatorSupergroupStatus(status);
           results.add(SharedVaultInfo(
-            chatId as int,
+            chatId,
             title,
             canWrite: canWrite,
             isOwner: isOwner,

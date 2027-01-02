@@ -366,4 +366,84 @@ void main() {
       isFalse,
     );
   });
+
+  test('QR authentication requests link, emits updates/refreshes, handles 2FA and ready',
+      () async {
+    final states = <AuthState>[];
+    final links = <String>[];
+    final stateSub = auth.states.listen(states.add);
+    final linkSub = auth.qrConfirmationLinks.listen(links.add);
+
+    td.onSend = (req) async {
+      if (req['@type'] == 'setTdlibParameters') {
+        td.emitUpdate({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {
+            '@type': 'authorizationStateWaitPhoneNumber',
+          },
+        });
+      }
+      if (req['@type'] == 'requestQrCodeAuthentication') {
+        td.emitUpdate({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {
+            '@type': 'authorizationStateWaitOtherDeviceConfirmation',
+            'link': 'tg://login?token=first',
+          },
+        });
+      }
+      if (req['@type'] == 'confirmQrCodeAuthentication') {
+        expect(req['link'], 'tg://login?token=first');
+        return {'@type': 'ok'};
+      }
+      return {'@type': 'ok'};
+    };
+
+    await auth.init();
+    await auth.requestQrCodeAuthentication();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(auth.current, AuthState.waitOtherDeviceConfirmation);
+    expect(auth.qrConfirmationLink, 'tg://login?token=first');
+    expect(links, ['tg://login?token=first']);
+
+    // Refresh link
+    td.emitUpdate({
+      '@type': 'updateAuthorizationState',
+      'authorization_state': {
+        '@type': 'authorizationStateWaitOtherDeviceConfirmation',
+        'link': 'tg://login?token=second',
+      },
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(auth.qrConfirmationLink, 'tg://login?token=second');
+    expect(links, ['tg://login?token=first', 'tg://login?token=second']);
+
+    // Confirm from mobile
+    await auth.confirmQrCodeAuthentication('tg://login?token=first');
+
+    // 2FA clears QR link
+    td.emitUpdate({
+      '@type': 'updateAuthorizationState',
+      'authorization_state': {
+        '@type': 'authorizationStateWaitPassword',
+      },
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(auth.current, AuthState.waitPassword);
+    expect(auth.qrConfirmationLink, isNull);
+
+    // Ready after password
+    td.emitUpdate({
+      '@type': 'updateAuthorizationState',
+      'authorization_state': {
+        '@type': 'authorizationStateReady',
+      },
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(auth.current, AuthState.ready);
+    expect(auth.qrConfirmationLink, isNull);
+
+    await stateSub.cancel();
+    await linkSub.cancel();
+  });
 }

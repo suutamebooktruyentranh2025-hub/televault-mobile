@@ -7,18 +7,37 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'providers/app_settings_provider.dart';
 import 'providers/app_update_provider.dart';
 import 'providers/session_provider.dart';
+import 'providers/tv_session_provider.dart';
 import 'screens/auth_screen.dart';
 import 'screens/home_shell.dart';
 import 'screens/telegram_api_setup_screen.dart';
-import 'settings/app_settings.dart';
+import 'screens/tv/tv_root_app.dart';
 import 'services/macos_window_theme.dart';
 import 'services/telegram/auth_service.dart' as tg;
+import 'services/tv/device_mode_service.dart';
+import 'settings/app_settings.dart';
 import 'theme/crawler_theme.dart';
 import 'widgets/app_ui_components.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final settings = AppSettingsProvider();
+  final isTv = await DeviceModeService.isAndroidTv();
+  if (isTv) {
+    runApp(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider.value(value: settings),
+          ChangeNotifierProvider(
+            create: (_) => TvSessionProvider()..start(),
+          ),
+        ],
+        child: const TvRootApp(),
+      ),
+    );
+    return;
+  }
+
   final updater = AppUpdateProvider();
   runApp(
     MultiProvider(

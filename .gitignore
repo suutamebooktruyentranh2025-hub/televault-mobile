@@ -66,3 +66,4 @@ RELEASE_BODY.md
 # Local agent plans & specs
 docs/plans/
 docs/superpowers/
+.superpowers/

@@ -1259,4 +1259,43 @@ void main() {
       expect(await slowFuture, equals(_kSampleJpeg));
     },
   );
+
+  test(
+    'remoteFailureCooldown skips repeated failing remote thumbnail requests',
+    () async {
+      final td = ScriptedTd();
+      var getMessageCalls = 0;
+      td.onSend = (r) async {
+        if (r['@type'] == 'getMessage') {
+          getMessageCalls++;
+          return {'@type': 'error', 'code': 500, 'message': 'unavailable'};
+        }
+        return {'@type': 'ok'};
+      };
+      final svc = OfflineThumbnailService(
+        td: td,
+        thumbRootDir: thumbDir.path,
+        keyService: keyService,
+        frameCapturer: (_) async => null,
+        remoteFailureCooldown: const Duration(minutes: 5),
+      );
+      addTearDown(svc.dispose);
+
+      final entry = VaultEntry(
+        messageId: 77,
+        path: '/Movies/large_fail.mp4',
+        size: 1024,
+        sha256: 'h',
+        mtime: DateTime.utc(2027, 1, 2),
+      );
+
+      expect(await svc.requestVaultThumbnail(chatId, entry), isNull);
+      final callsAfterFirst = getMessageCalls;
+      expect(callsAfterFirst, greaterThan(0));
+
+      // Second call within cooldown must return null immediately without hitting TDLib.
+      expect(await svc.requestVaultThumbnail(chatId, entry), isNull);
+      expect(getMessageCalls, equals(callsAfterFirst));
+    },
+  );
 }

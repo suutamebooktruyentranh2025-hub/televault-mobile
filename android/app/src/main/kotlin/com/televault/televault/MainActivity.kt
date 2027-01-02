@@ -1,9 +1,11 @@
 package com.televault.televault
 
 import android.Manifest
+import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.MediaDataSource
@@ -33,10 +35,38 @@ class MainActivity : FlutterFragmentActivity() {
     private var bgPlaybackChannel: MethodChannel? = null
     private var requestedNotificationPermission = false
 
+    private fun isAndroidTvMode(): Boolean {
+        val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        if (uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION) {
+            return true
+        }
+        return packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         TvencPlatform(this, flutterEngine.dartExecutor.binaryMessenger)
         ytDlpPlatform = YtDlpPlatform(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.televault.televault/device_mode",
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "isAndroidTv" -> result.success(isAndroidTvMode())
+                "setSecureScreen" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    mainHandler.post {
+                        if (enabled) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        }
+                    }
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "com.televault.televault/video_thumbnail",
@@ -69,6 +99,10 @@ class MainActivity : FlutterFragmentActivity() {
             channel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "start", "update" -> {
+                        if (isAndroidTvMode()) {
+                            result.success(null)
+                            return@setMethodCallHandler
+                        }
                         val isStart = call.method == "start"
                         if (isStart &&
                             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -185,6 +219,7 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (isAndroidTvMode()) return
         if (intent.getBooleanExtra(BackgroundMediaService.EXTRA_OPEN_PLAYER, false)) {
             mainHandler.post {
                 bgPlaybackChannel?.invokeMethod("openPlayer", null)

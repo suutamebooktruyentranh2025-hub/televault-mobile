@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Deep cinema navy background -->
+    <path
+        android:fillColor="#FF080F19"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle horizon glow strip -->
+    <path
+        android:fillColor="#FF12263D"
+        android:pathData="M0,118h320v62h-320z" />
+    <path
+        android:fillColor="#33378BF3"
+        android:pathData="M24,24 L170,24 L120,156 L24,156 Z" />
+    <!-- TeleVault emblem mark -->
+    <path
+        android:fillColor="#FF34A853"
+        android:pathData="M82,92 L114,42 L152,42 L120,92 Z" />
+    <path
+        android:fillColor="#FF4285F4"
+        android:pathData="M56,138 L82,92 L158,92 L184,138 Z" />
+    <!-- Minimalist TV accent bar -->
+    <path
+        android:fillColor="#FF94DCFF"
+        android:pathData="M206,74 L268,74 C272,74 275,77 275,81 L275,85 C275,89 272,92 268,92 L206,92 C202,92 199,89 199,85 L199,81 C199,77 202,74 206,74 Z" />
+    <path
+        android:fillColor="#FF9ED2FF"
+        android:pathData="M206,102 L252,102 C255,102 257,104 257,107 C257,110 255,112 252,112 L206,112 C203,112 201,110 201,107 C201,104 203,102 206,102 Z" />
+</vector>

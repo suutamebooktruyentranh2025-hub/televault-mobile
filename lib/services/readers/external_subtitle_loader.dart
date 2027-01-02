@@ -27,6 +27,7 @@ class ExternalSubtitleLoader {
   ExternalSubtitleLoader({
     required this.chatId,
     this.vault,
+    this.td,
     this.offlineService,
     this.tvencKeyService,
     Directory? tempDir,
@@ -36,6 +37,7 @@ class ExternalSubtitleLoader {
 
   final int chatId;
   final VaultService? vault;
+  final TdSender? td;
   final OfflineDownloadService? offlineService;
   final TvencKeyService? tvencKeyService;
   final Directory? _tempDir;
@@ -94,7 +96,7 @@ class ExternalSubtitleLoader {
     if (_disposed) return null;
 
     if (sourcePath == null &&
-        vault != null &&
+        (vault != null || td != null) &&
         candidate.entry != null &&
         candidate.messageId > 0) {
       sourcePath = await _downloadSilently(candidate);
@@ -119,10 +121,31 @@ class ExternalSubtitleLoader {
     return sourcePath;
   }
 
+  int? _extractFileId(Map<String, dynamic> msg) {
+    final content = msg['content'] as Map<String, dynamic>?;
+    final type = content?['@type'];
+    final Map<String, dynamic>? file;
+    if (type == 'messageDocument') {
+      file = (content!['document'] as Map<String, dynamic>?)?['document']
+          as Map<String, dynamic>?;
+    } else if (type == 'messageVideo') {
+      file = (content!['video'] as Map<String, dynamic>?)?['video']
+          as Map<String, dynamic>?;
+    } else {
+      return null;
+    }
+    final id = file?['id'];
+    if (id is int) return id;
+    if (id is num) return id.toInt();
+    return null;
+  }
+
   Future<String?> _downloadSilently(ExternalSubtitleCandidate candidate) async {
     final v = vault;
+    final client = td ?? v?.td;
+    final targetChatId = v?.chatId ?? chatId;
     final entry = candidate.entry;
-    if (v == null || entry == null) return null;
+    if (client == null || entry == null) return null;
     if (entry.size > maxSubtitleBytes) return null;
     if (entry.parts != null && entry.parts!.length > 1) return null;
 
@@ -131,19 +154,21 @@ class ExternalSubtitleLoader {
     var completed = false;
     String? resultPath;
     try {
-      final msg = await v.td
+      final msg = await client
           .send({
             '@type': 'getMessage',
-            'chat_id': v.chatId,
+            'chat_id': targetChatId,
             'message_id': candidate.messageId,
           })
           .timeout(downloadTimeout);
-      fileId = v.channel.tdFileIdFromMessage(msg);
+      fileId = v != null
+          ? v.channel.tdFileIdFromMessage(msg)
+          : _extractFileId(msg);
       if (fileId == null || _disposed) return null;
 
-      v.td.acquireDownload(fileId);
+      client.acquireDownload(fileId);
       acquired = true;
-      final dl = await v.td
+      final dl = await client
           .send({
             '@type': 'downloadFile',
             'file_id': fileId,
@@ -156,16 +181,16 @@ class ExternalSubtitleLoader {
       if (local['is_downloading_completed'] == true) {
         resultPath = local['path'] as String?;
       } else {
-        resultPath = await _waitForDownload(v, fileId);
+        resultPath = await _waitForDownload(client, fileId);
       }
       completed = resultPath != null && resultPath.isNotEmpty;
     } catch (e) {
       debugPrint('[ExternalSub] download failed for ${candidate.displayName}: $e');
     } finally {
       if (acquired && fileId != null) {
-        final shouldCancel = v.td.releaseDownload(fileId) && !completed;
+        final shouldCancel = client.releaseDownload(fileId) && !completed;
         if (shouldCancel) {
-          unawaited(_cancelBestEffort(v, fileId));
+          unawaited(_cancelBestEffort(client, fileId));
         }
       }
     }
@@ -177,17 +202,19 @@ class ExternalSubtitleLoader {
       return null;
     }
 
-    try {
-      await v.db.setLocalPath(candidate.messageId, resultPath);
-    } catch (_) {
-      // Best-effort cache index update.
+    if (v != null) {
+      try {
+        await v.db.setLocalPath(candidate.messageId, resultPath);
+      } catch (_) {
+        // Best-effort cache index update.
+      }
     }
     return resultPath;
   }
 
-  Future<String?> _waitForDownload(VaultService v, int fileId) async {
+  Future<String?> _waitForDownload(TdSender client, int fileId) async {
     final completer = Completer<String?>();
-    final sub = v.td.updates.listen((event) {
+    final sub = client.updates.listen((event) {
       if (event['@type'] != 'updateFile') return;
       final file = event['file'];
       if (file is! Map || file['id'] != fileId) return;
@@ -213,9 +240,9 @@ class ExternalSubtitleLoader {
     }
   }
 
-  Future<void> _cancelBestEffort(VaultService v, int fileId) async {
+  Future<void> _cancelBestEffort(TdSender client, int fileId) async {
     try {
-      await v.td.send({
+      await client.send({
         '@type': 'cancelDownloadFile',
         'file_id': fileId,
         'only_if_pending': false,

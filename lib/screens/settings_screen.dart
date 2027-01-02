@@ -10,6 +10,7 @@ import '../models/video_player_preferences.dart';
 import '../providers/app_settings_provider.dart';
 import '../providers/app_update_provider.dart';
 import '../providers/session_provider.dart';
+import '../providers/shared_vault_provider.dart';
 import '../services/crypto/tvenc_key_service.dart';
 import '../services/crypto/tvenc_platform.dart';
 import '../services/save_as_access.dart';
@@ -27,6 +28,7 @@ import '../widgets/app_ui_components.dart';
 import '../widgets/app_update_modal.dart';
 import '../widgets/crypto/vault_passphrase_dialog.dart';
 import '../widgets/theme_card_picker.dart';
+import 'tv_management/tv_devices_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   final bool showAppBar;
@@ -1713,6 +1715,52 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 const SizedBox(height: 14),
               ],
+
+              // Always-visible top-level Android TV card (never hidden in a collapsed section)
+              AppSurfaceCard(
+                key: const ValueKey<String>('settings_tv_devices_card'),
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                child: ListTile(
+                  leading: const AppIconBadge(
+                    icon: Icons.tv_rounded,
+                    size: 38,
+                    iconSize: 20,
+                  ),
+                  title: Text(
+                    s['settings_tv_devices']!,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  subtitle: Text(
+                    s['settings_tv_devices_hint']!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right_rounded,
+                    color: cs.onSurfaceVariant,
+                    size: 20,
+                  ),
+                  onTap: () {
+                    SharedVaultProvider? sharedVault;
+                    try {
+                      sharedVault = context.read<SharedVaultProvider?>();
+                    } catch (_) {
+                      sharedVault = null;
+                    }
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => TvDevicesScreen(
+                          sharedVaultProvider: sharedVault,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 14),
 
               // 3. Account section
               AppSurfaceCard(

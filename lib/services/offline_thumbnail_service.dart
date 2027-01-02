@@ -43,11 +43,13 @@ class OfflineThumbnailService extends ChangeNotifier {
     required String thumbRootDir,
     required TvencKeyService keyService,
     VideoFrameCapturer? frameCapturer,
+    Duration? remoteFailureCooldown,
     this.td,
     this.imageCache,
   })  : _thumbRootDir = thumbRootDir,
         _keyService = keyService,
-        _frameCapturer = frameCapturer ?? captureVideoFrame {
+        _frameCapturer = frameCapturer ?? captureVideoFrame,
+        _remoteFailureCooldown = remoteFailureCooldown {
     _keyService.sessionRevision.addListener(_handleSessionChanged);
     unawaited(_syncUnlockState());
   }
@@ -86,6 +88,8 @@ class OfflineThumbnailService extends ChangeNotifier {
   final String _thumbRootDir;
   final TvencKeyService _keyService;
   final VideoFrameCapturer _frameCapturer;
+  final Duration? _remoteFailureCooldown;
+  final Map<String, DateTime> _failedRemoteUntil = <String, DateTime>{};
 
   final Map<String, Uint8List> _ramPlain = <String, Uint8List>{};
   final Map<String, Uint8List> _ramEncrypted = <String, Uint8List>{};
@@ -237,9 +241,20 @@ class OfflineThumbnailService extends ChangeNotifier {
         (entry.isEncrypted ? !isVaultUnlocked : !isStreamableVideo(entry.name))) {
       return Future.value(null);
     }
+    final key = _keyOf(chatId, entry.messageId);
+    final cooldown = _remoteFailureCooldown;
+    if (cooldown != null) {
+      final until = _failedRemoteUntil[key];
+      if (until != null) {
+        if (DateTime.now().isBefore(until)) {
+          return Future.value(null);
+        }
+        _failedRemoteUntil.remove(key);
+      }
+    }
     final path = entry.localPath;
     return _enqueue(
-      key: _keyOf(chatId, entry.messageId),
+      key: key,
       source: path == null || path.isEmpty ? null : File(path),
       isEncrypted: entry.isEncrypted,
       visible: visible,
@@ -350,32 +365,51 @@ class OfflineThumbnailService extends ChangeNotifier {
     bool wanted() => !_disposed && viewers.any((check) => check());
     final ready = capture == null ? _serialQueue : Future<void>.value();
     final pending = ready.then<Uint8List?>((_) async {
+      Uint8List? result;
+      bool hadRemote = false;
       try {
         if (!wanted()) return null;
         final local = source != null && source.existsSync() ? source : null;
         if (local == null && preview == null) return null;
         final remote = local == null ? preview : null;
         if (remote != null) {
+          hadRemote = true;
           remote.visible = wanted;
           _activePreview = remote;
         }
         if (revision != null) {
           if (revision != _keyService.sessionRevision.value) return null;
-          return await _loadOrGenerateEncryptedVideo(
+          result = await _loadOrGenerateEncryptedVideo(
             local,
             key,
             capture,
             revision,
             remote,
           );
+          return result;
         }
         final cached = _ramPlain[key];
-        if (cached != null) return cached;
-        if (isComic) return await _loadOrGenerateCbz(local!, key);
-        return await _loadOrGeneratePlainVideo(local, key, capture, remote);
+        if (cached != null) {
+          result = cached;
+          return result;
+        }
+        if (isComic) {
+          result = await _loadOrGenerateCbz(local!, key);
+          return result;
+        }
+        result = await _loadOrGeneratePlainVideo(local, key, capture, remote);
+        return result;
       } catch (_) {
         return null;
       } finally {
+        final cooldown = _remoteFailureCooldown;
+        if (cooldown != null && hadRemote) {
+          if (result != null) {
+            _failedRemoteUntil.remove(key);
+          } else if (wanted()) {
+            _failedRemoteUntil[key] = DateTime.now().add(cooldown);
+          }
+        }
         if (_activePreview == preview) _activePreview = null;
         _inFlight.remove(key);
         await preview?.dispose();

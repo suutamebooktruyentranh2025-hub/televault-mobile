@@ -27,11 +27,21 @@ class VaultVideoThumbnail extends StatefulWidget {
 
 class _VaultVideoThumbnailState extends State<VaultVideoThumbnail> {
   Object? _request;
+  Timer? _deferTimer;
+
+  @override
+  void dispose() {
+    _deferTimer?.cancel();
+    _deferTimer = null;
+    super.dispose();
+  }
 
   Widget _buildForService(OfflineThumbnailService? service) {
     final entry = widget.entry;
     final chat = widget.chatId;
     if (service == null || (entry.isEncrypted && !service.isVaultUnlocked)) {
+      _deferTimer?.cancel();
+      _deferTimer = null;
       _request = null;
       return widget.placeholder;
     }
@@ -49,17 +59,31 @@ class _VaultVideoThumbnailState extends State<VaultVideoThumbnail> {
     );
     if (bytes == null) {
       if (_request != id) {
+        _deferTimer?.cancel();
+        _deferTimer = null;
         _request = id;
         bool visible() => mounted && _request == id;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!visible()) return;
-          unawaited(
-            service.requestVaultThumbnail(chat, entry, visible: visible),
-          );
+          if (Scrollable.recommendDeferredLoadingForContext(context)) {
+            _deferTimer = Timer(const Duration(milliseconds: 120), () {
+              _deferTimer = null;
+              if (!visible()) return;
+              unawaited(
+                service.requestVaultThumbnail(chat, entry, visible: visible),
+              );
+            });
+          } else {
+            unawaited(
+              service.requestVaultThumbnail(chat, entry, visible: visible),
+            );
+          }
         });
       }
       return widget.placeholder;
     }
+    _deferTimer?.cancel();
+    _deferTimer = null;
     _request = null;
     return Image.memory(
       bytes,
