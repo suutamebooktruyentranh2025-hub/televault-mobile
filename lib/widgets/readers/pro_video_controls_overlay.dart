@@ -110,6 +110,7 @@ class ProVideoControlsOverlay extends StatefulWidget {
     required this.onSelectAudioTrack,
     required this.onSelectSubtitleTrack,
     required this.onToggleOrientation,
+    this.onRotateOrientation,
     this.isEncrypted = false,
     this.isFullscreen = true,
     this.onSwipeUpFullscreen,
@@ -132,6 +133,7 @@ class ProVideoControlsOverlay extends StatefulWidget {
   final ValueChanged<String> onSelectAudioTrack;
   final ValueChanged<String?> onSelectSubtitleTrack;
   final VoidCallback onToggleOrientation;
+  final VoidCallback? onRotateOrientation;
   final VoidCallback? onSwipeUpFullscreen;
   final VoidCallback? onSwipeDownExit;
   final ValueChanged<double>? onPresentationDragUpdate;
@@ -1087,6 +1089,24 @@ class _ProVideoControlsOverlayState extends State<ProVideoControlsOverlay> {
                                   _scheduleAutoHide();
                                 },
                               ),
+                              if (widget.isFullscreen &&
+                                  widget.onRotateOrientation != null &&
+                                  (widget.onSwipeUpFullscreen != null ||
+                                      widget.onSwipeDownExit != null))
+                                IconButton(
+                                  key: const ValueKey('video-pro-rotate-btn'),
+                                  tooltip: s['video_pro_rotate_tooltip'],
+                                  visualDensity: VisualDensity.compact,
+                                  icon: const Icon(
+                                    Icons.screen_rotation_rounded,
+                                    color: Colors.white,
+                                    size: 20,
+                                  ),
+                                  onPressed: () {
+                                    widget.onRotateOrientation!();
+                                    _scheduleAutoHide();
+                                  },
+                                ),
                               IconButton(
                                 tooltip: (widget.onSwipeUpFullscreen != null ||
                                         widget.onSwipeDownExit != null)

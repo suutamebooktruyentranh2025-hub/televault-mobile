@@ -1442,6 +1442,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     required bool isFullscreen,
     required VoidCallback onBack,
     required VoidCallback onToggleOrientation,
+    VoidCallback? onRotateOrientation,
     VoidCallback? onSwipeUpFullscreen,
     VoidCallback? onSwipeDownExit,
   }) {
@@ -1523,6 +1524,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         }
       },
       onToggleOrientation: onToggleOrientation,
+      onRotateOrientation: onRotateOrientation,
       onSwipeUpFullscreen: onSwipeUpFullscreen,
       onSwipeDownExit: onSwipeDownExit,
       onPresentationDragUpdate: widget.onPresentationDragUpdate,
@@ -2022,6 +2024,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   onToggleOrientation: isOverlayFullscreen
                       ? widget.onExitFullscreen!
                       : _toggleOrientation,
+                  onRotateOrientation: (isOverlayFullscreen && _isMobilePlatform)
+                      ? _toggleOrientation
+                      : null,
                   onSwipeDownExit: widget.onExitFullscreen,
                 ),
               ],
