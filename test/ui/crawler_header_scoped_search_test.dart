@@ -254,7 +254,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(h.session.queue.tasks.first.status, TransferStatus.cancelled);
     expect(h.session.queue.tasks.last.status, TransferStatus.running);
-    await tester.tap(find.textContaining(h.settings.t('upload_tab_download')));
+    await tester.tap(find.byKey(const ValueKey('header-transfers-section-picker')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('transfers-section-opt-download')));
     await tester.pumpAndSettle();
     await tester.tap(find.text(h.settings.t('transfers_cancel_all')));
     await tester.pumpAndSettle();

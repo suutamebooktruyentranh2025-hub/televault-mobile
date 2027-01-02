@@ -3,6 +3,7 @@ package com.televault.televault
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -218,6 +219,14 @@ class YtDlpPlatform(
                     }
                 }
                 result.success(true)
+            }
+            "getFreeDiskSpace" -> {
+                val path = call.argument<String>("path")?.trim().orEmpty()
+                runAsync(result) {
+                    val target = if (path.isNotEmpty()) File(path) else appContext.cacheDir
+                    val existing = if (target.exists()) target else target.parentFile ?: appContext.cacheDir
+                    StatFs(existing.absolutePath).availableBytes
+                }
             }
             else -> result.notImplemented()
         }

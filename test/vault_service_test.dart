@@ -1207,4 +1207,138 @@ void main() {
     expect(fallbackTask.uploaderLabel, isNull);
     expect(td.sent.where((r) => r['@type'] == 'sendMessage'), hasLength(1));
   });
+
+  test('enqueueUpload splits plain files larger than maxSinglePartBytes into parts and manifest', () async {
+    final dir = await Directory.systemTemp.createTemp('vault_plain_split');
+    addTearDown(() => dir.delete(recursive: true));
+    final data = List<int>.generate(25, (i) => i);
+    final file = await File('${dir.path}/big.mp4').writeAsBytes(data);
+
+    var nextMsgId = 500;
+    final captions = <String>[];
+    td.onSend = (req) async {
+      if (req['@type'] == 'sendMessage') {
+        final content = req['input_message_content'] as Map<String, dynamic>;
+        final doc = content['document'] as Map<String, dynamic>? ?? content;
+        final cap = (content['caption'] ?? doc['caption']) as Map<String, dynamic>?;
+        captions.add((cap?['text'] as String?) ?? '');
+        return {'id': nextMsgId++, 'chat_id': -100};
+      }
+      return {'@type': 'ok'};
+    };
+
+    final (task, done) = vault.enqueueUpload(
+      file,
+      '/Videos/big.mp4',
+      maxSinglePartBytes: 10,
+    );
+    await done.timeout(const Duration(seconds: 2));
+
+    expect(task.status, TransferStatus.done);
+    expect(captions, hasLength(4)); // 3 parts + 1 manifest
+    final saved = (await db.getAll()).single;
+    expect(saved.path, '/Videos/big.mp4');
+    expect(saved.size, 25);
+    expect(saved.parts, isNotNull);
+    expect(saved.parts!.map((p) => (p.offset, p.size)).toList(), [
+      (0, 10),
+      (10, 10),
+      (20, 5),
+    ]);
+  });
+
+  test('FILE_PARTS_INVALID does not retry across other bots or record bot lastError', () async {
+    final dir = await Directory.systemTemp.createTemp('vault_bot_file_parts');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = await File('${dir.path}/huge.mp4').writeAsBytes([1, 2, 3, 4]);
+
+    final store = BotPoolStore(dir.path)..setEnabled(true);
+    final b1 = store.addBot(token: '111111:TOKEN_ONE_1234567890123');
+    final b2 = store.addBot(token: '222222:TOKEN_TWO_1234567890123');
+
+    var b1Sends = 0;
+    var b2Sends = 0;
+    ScriptedTd makeBotTd({
+      required String username,
+      required void Function() onSendMessage,
+    }) {
+      final btd = ScriptedTd();
+      btd.onSend = (req) async {
+        switch (req['@type']) {
+          case 'getAuthorizationState':
+            return {'@type': 'authorizationStateWaitPhoneNumber'};
+          case 'checkAuthenticationBotToken':
+            btd.updateCtrl.add({
+              '@type': 'updateAuthorizationState',
+              'authorization_state': {'@type': 'authorizationStateReady'},
+            });
+            return {'@type': 'ok'};
+          case 'getMe':
+            return {
+              '@type': 'user',
+              'first_name': username,
+              'usernames': {'editable_username': username},
+            };
+          case 'getChat':
+            return {'@type': 'chat', 'id': -100};
+          case 'sendMessage':
+            onSendMessage();
+            throw Exception('FILE_PARTS_INVALID');
+          default:
+            return {'@type': 'ok'};
+        }
+      };
+      return btd;
+    }
+
+    final botTds = <String, ScriptedTd>{
+      b1.id: makeBotTd(username: 'bot_one', onSendMessage: () => b1Sends++),
+      b2.id: makeBotTd(username: 'bot_two', onSendMessage: () => b2Sends++),
+    };
+    final pool = BotUploadPool(
+      store: store,
+      rootDataDir: dir.path,
+      getApiCredentials: () => (apiId: 1, apiHash: 'hash'),
+      createClient: ({required botId, required tdDir, required filesDir}) async =>
+          botTds[botId]!,
+    );
+    addTearDown(pool.dispose);
+    await pool.syncClients();
+
+    final botVault = VaultService(
+      td: td,
+      db: db,
+      channel: ChannelService(td, db),
+      queue: TransferQueue(maxConcurrent: 1, baseBackoff: Duration.zero),
+      chatId: -100,
+      botUploadPool: pool,
+    );
+
+    td.responses['sendMessage'] = [
+      {'id': 950, 'chat_id': -100},
+    ];
+    final (task, done) = botVault.enqueueUpload(file, '/huge.mp4');
+    await done.timeout(const Duration(seconds: 2));
+
+    expect(task.status, TransferStatus.done);
+    expect(b1Sends + b2Sends, 1);
+    final bots = pool.getSnapshot().bots;
+    expect(bots.every((b) => b.lastError == null), isTrue);
+    expect(task.uploaderType, 'account');
+  });
+
+  test('enqueueUpload handles missing file cleanly and respects restartable false', () async {
+    final missing = File('${Directory.systemTemp.path}/definitely_missing_${DateTime.now().microsecondsSinceEpoch}.mp4');
+    final (task, done) = vault.enqueueUpload(
+      missing,
+      '/Videos/missing.mp4',
+      restartable: false,
+    );
+    await done.timeout(const Duration(seconds: 2));
+
+    expect(task.restartable, isFalse);
+    expect(task.status, TransferStatus.failed);
+    expect(task.canRetry, isFalse);
+    expect(task.error, isA<FileSystemException>());
+  });
 }

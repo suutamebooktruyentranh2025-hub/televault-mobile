@@ -37,6 +37,8 @@ abstract class YtDlpBridge {
   });
 
   Future<void> cancel(String processId);
+
+  Future<int?> getFreeDiskSpace(String path) async => null;
 }
 
 int _formatSizeBytes(Map<String, dynamic> f, double? durationSec) {
@@ -292,11 +294,22 @@ class MethodChannelYtDlpBridge implements YtDlpBridge {
   Future<void> cancel(String processId) async {
     await _method.invokeMethod<bool>('cancel', {'processId': processId});
   }
+
+  @override
+  Future<int?> getFreeDiskSpace(String path) async {
+    try {
+      final res = await _method.invokeMethod<int>('getFreeDiskSpace', {'path': path});
+      return res;
+    } catch (_) {
+      return null;
+    }
+  }
 }
 
 /// On-device `yt-dlp` engine backed by embedded `youtubedl-android` on Android.
 class NativeYtDlpEngine implements YoutubeDownloaderEngine {
   final YtDlpBridge bridge;
+  final Map<String, Map<int, int>> _estimatedSizesByVideoId = {};
 
   NativeYtDlpEngine({required this.bridge});
 
@@ -306,13 +319,22 @@ class NativeYtDlpEngine implements YoutubeDownloaderEngine {
   static Future<({String status, String version})> updateAndroidYtDlp() =>
       MethodChannelYtDlpBridge.updateYtDlp();
 
+  Future<int?> getFreeDiskSpace(String path) => bridge.getFreeDiskSpace(path);
+
   @override
   ParsedYoutubeUrl parseUrl(String rawUrl) => parseYoutubeUrl(rawUrl);
 
   @override
   Future<YoutubeSourceInfo> inspectUrl(String rawUrl) async {
     final jsonOut = await bridge.inspect(rawUrl.trim());
-    return parseYtDlpInspectJson(jsonOut, rawUrl);
+    final info = parseYtDlpInspectJson(jsonOut, rawUrl);
+    if (info.videoId != null && info.qualitySizeBytes.isNotEmpty) {
+      if (_estimatedSizesByVideoId.length >= 64) {
+        _estimatedSizesByVideoId.remove(_estimatedSizesByVideoId.keys.first);
+      }
+      _estimatedSizesByVideoId[info.videoId!] = info.qualitySizeBytes;
+    }
+    return info;
   }
 
   @override
@@ -328,6 +350,8 @@ class NativeYtDlpEngine implements YoutubeDownloaderEngine {
     String videoId, {
     required int preferredHeight,
   }) async {
+    final cachedSizes = _estimatedSizesByVideoId[videoId];
+    final estimatedSize = cachedSizes?[preferredHeight] ?? 0;
     return YoutubeDownloadPlan(
       videoStream: YoutubeStreamRef(
         url: Uri(
@@ -338,7 +362,7 @@ class NativeYtDlpEngine implements YoutubeDownloaderEngine {
             'height': '$preferredHeight',
           },
         ),
-        sizeBytes: 0,
+        sizeBytes: estimatedSize,
         isMuxed: true,
         qualityLabel: '${preferredHeight}p',
         containerName: 'mp4',

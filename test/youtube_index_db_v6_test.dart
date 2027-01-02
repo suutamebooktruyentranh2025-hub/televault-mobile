@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:televault/models/vault_entry.dart';
 import 'package:televault/models/youtube_sync_models.dart';
 import 'package:televault/services/index_db.dart';
 
@@ -103,5 +104,95 @@ void main() {
     await db.deleteYoutubePlaylist('PL123');
     expect(await db.getYoutubePlaylist('PL123'), isNull);
     expect(await db.listYoutubeSyncedVideos('PL123'), isEmpty);
+  });
+
+  test('YoutubeQuickPrefs persists independently per account DB and detects corruption', () async {
+    final pathA = nextTestDbPath();
+    final pathB = nextTestDbPath();
+    addTearDown(() async {
+      await deleteTestDb(pathA);
+      await deleteTestDb(pathB);
+    });
+
+    final dbA = await IndexDb.open(databaseFactoryFfi, pathA);
+    final dbB = await IndexDb.open(databaseFactoryFfi, pathB);
+    addTearDown(dbA.close);
+    addTearDown(dbB.close);
+
+    expect(await dbA.getYoutubeQuickPrefs(), isNull);
+    final emptyLoad = await dbA.loadYoutubeQuickPrefs();
+    expect(emptyLoad.prefs, isNull);
+    expect(emptyLoad.corrupted, isFalse);
+
+    const prefsA = YoutubeQuickPrefs(
+      targetChatId: -100111,
+      preferredQuality: 720,
+      encryptEnabled: true,
+      customVideoFolder: '/Custom/Videos/',
+    );
+    expect(prefsA.resolveVideoFolder(), '/Custom/Videos/');
+    expect(prefsA.resolvePlaylistFolder('My Show'), '/YouTube/My Show/');
+
+    const prefsB = YoutubeQuickPrefs(
+      targetChatId: -100222,
+      preferredQuality: 1080,
+      encryptEnabled: false,
+      customPlaylistFolder: '/Archive/PL/',
+    );
+    expect(prefsB.resolveVideoFolder(), kYoutubeSingleVideosFolder);
+    expect(prefsB.resolvePlaylistFolder('Any'), '/Archive/PL/');
+
+    await dbA.setYoutubeQuickPrefs(prefsA);
+    await dbB.setYoutubeQuickPrefs(prefsB);
+
+    final loadedA = await dbA.getYoutubeQuickPrefs();
+    final loadedB = await dbB.getYoutubeQuickPrefs();
+    expect(loadedA, prefsA);
+    expect(loadedB, prefsB);
+
+    // Corrupt raw kv value directly and re-open IndexDb to confirm corruption flag
+    final raw = await databaseFactoryFfi.openDatabase(pathA);
+    await raw.insert(
+      'kv',
+      {'key': 'youtube_quick_prefs_v1', 'value': '{not-json'},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    await raw.close();
+
+    final reopenedA = await IndexDb.open(databaseFactoryFfi, pathA);
+    addTearDown(reopenedA.close);
+    final corrupt = await reopenedA.loadYoutubeQuickPrefs();
+    expect(corrupt.prefs, isNull);
+    expect(corrupt.corrupted, isTrue);
+  });
+
+  test('findYoutubeVideoIdsInFolder matches exact parent dir and encryption mode', () async {
+    final path = nextTestDbPath();
+    addTearDown(() => deleteTestDb(path));
+    final db = await IndexDb.open(databaseFactoryFfi, path);
+    addTearDown(db.close);
+
+    final t = DateTime.utc(2027, 1, 1);
+    for (final e in [
+      VaultEntry(messageId: 1, path: '/YouTube/Mix/Clip A [vidA01].mp4', size: 10, sha256: '', mtime: t),
+      VaultEntry(messageId: 2, path: '/YouTube/Mix/Clip B [vidB02].mp4.tvenc', size: 10, sha256: '', mtime: t),
+      VaultEntry(messageId: 3, path: '/YouTube/Mix2/Clip C [vidC03].mp4', size: 10, sha256: '', mtime: t),
+      VaultEntry(messageId: 4, path: '/YouTube/Mix/Sub/Clip D [vidD04].mp4', size: 10, sha256: '', mtime: t),
+    ]) {
+      await db.upsert(e);
+    }
+
+    expect(
+      await db.findYoutubeVideoIdsInFolder('/YouTube/Mix/', encryptEnabled: false),
+      {'vidA01'},
+    );
+    expect(
+      await db.findYoutubeVideoIdsInFolder('/YouTube/Mix/', encryptEnabled: true),
+      {'vidB02'},
+    );
+    expect(
+      await db.findYoutubeVideoIdsInFolder('/YouTube/Mix2/', encryptEnabled: false),
+      {'vidC03'},
+    );
   });
 }

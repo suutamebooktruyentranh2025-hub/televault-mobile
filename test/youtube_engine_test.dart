@@ -175,4 +175,60 @@ void main() {
     expect(allClients, contains(YoutubeApiClient.ios));
     expect(allClients, contains(YoutubeApiClient.androidSdkless));
   });
+
+  test('resolveParsedYoutubeScope and canonicalizeYoutubeUrl handle mixed, tracking params, and shorts', () {
+    // Watch with tracking params
+    expect(
+      canonicalizeYoutubeUrl(
+        'https://www.youtube.com/watch?v=abc123&si=track&pp=xyz&feature=share&t=30',
+      ),
+      'https://www.youtube.com/watch?v=abc123',
+    );
+
+    // youtu.be
+    expect(
+      canonicalizeYoutubeUrl('https://youtu.be/xyz789?si=abc'),
+      'https://www.youtube.com/watch?v=xyz789',
+    );
+
+    // Shorts
+    expect(
+      canonicalizeYoutubeUrl('https://www.youtube.com/shorts/sh001?feature=share'),
+      'https://www.youtube.com/watch?v=sh001',
+    );
+
+    // Playlist
+    expect(
+      canonicalizeYoutubeUrl('https://www.youtube.com/playlist?list=PL12345&si=abc'),
+      'https://www.youtube.com/playlist?list=PL12345',
+    );
+
+    // Mixed defaults to videoOnly and NEVER drops the selected videoId
+    const mixedUrl = 'https://www.youtube.com/watch?v=selVid&list=PL99&index=4&si=trk';
+    final parsedMixed = parseYoutubeUrl(mixedUrl);
+    final videoScoped = resolveParsedYoutubeScope(parsedMixed);
+    expect(videoScoped.kind, YoutubeUrlKind.video);
+    expect(videoScoped.videoId, 'selVid');
+    expect(videoScoped.playlistId, isNull);
+    expect(
+      canonicalizeYoutubeUrl(mixedUrl),
+      'https://www.youtube.com/watch?v=selVid',
+    );
+
+    // Mixed with explicit playlist scope
+    final plScoped = resolveParsedYoutubeScope(
+      parsedMixed,
+      mixedScope: YoutubeMixedScope.playlist,
+    );
+    expect(plScoped.kind, YoutubeUrlKind.playlist);
+    expect(plScoped.playlistId, 'PL99');
+    expect(plScoped.videoId, isNull);
+    expect(
+      canonicalizeYoutubeUrl(mixedUrl, mixedScope: YoutubeMixedScope.playlist),
+      'https://www.youtube.com/playlist?list=PL99',
+    );
+
+    // Invalid URL throws
+    expect(() => canonicalizeYoutubeUrl('https://example.com/nope'), throwsFormatException);
+  });
 }

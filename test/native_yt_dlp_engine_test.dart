@@ -40,6 +40,9 @@ class _FakeBridge implements YtDlpBridge {
     cancelledIds.add(processId);
   }
 
+  @override
+  Future<int?> getFreeDiskSpace(String path) async => null;
+
   void dispose() {
     _progressCtrl.close();
   }

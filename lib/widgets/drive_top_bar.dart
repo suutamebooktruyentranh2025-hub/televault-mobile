@@ -195,6 +195,117 @@ class _DriveTopBarState extends State<DriveTopBar> {
         ),
       );
     }
+    if (ui.section == DriveSection.youtube) {
+      final isSync = ui.youtubeSectionMode == YoutubeSectionMode.sync;
+      final title = s['youtube_title'] ?? 'YouTube';
+      final activeLabel = isSync
+          ? (s['youtube_section_sync'] ?? title)
+          : (s['youtube_section_playlist'] ?? 'Playlist');
+      final activeIcon =
+          isSync ? Icons.sync_rounded : Icons.playlist_play_rounded;
+      return Tooltip(
+        message: title,
+        child: Semantics(
+          button: true,
+          child: InkWell(
+            key: const ValueKey('header-youtube-section-picker'),
+            borderRadius: BorderRadius.circular(20),
+            onTap: () => showAppOptionsSheet<YoutubeSectionMode>(
+              context,
+              sheetKey: const ValueKey('header-youtube-section-sheet'),
+              title: title,
+              options: [
+                AppSheetOption<YoutubeSectionMode>(
+                  optionKey: const ValueKey('youtube-section-opt-sync'),
+                  value: YoutubeSectionMode.sync,
+                  label: s['youtube_section_sync'] ?? title,
+                  subtitle: s['youtube_section_sync_sub'],
+                  icon: Icons.sync_rounded,
+                  selected: isSync,
+                ),
+                AppSheetOption<YoutubeSectionMode>(
+                  optionKey: const ValueKey('youtube-section-opt-playlist'),
+                  value: YoutubeSectionMode.playlist,
+                  label: s['youtube_section_playlist'] ?? 'Playlist',
+                  subtitle: s['youtube_section_playlist_sub'],
+                  icon: Icons.playlist_play_rounded,
+                  selected: !isSync,
+                ),
+              ],
+              onSelected: ui.setYoutubeSectionMode,
+            ),
+            child: _HeaderSectionPill(
+              icon: activeIcon,
+              label: activeLabel,
+              dropdown: true,
+            ),
+          ),
+        ),
+      );
+    }
+    if (ui.section == DriveSection.transfers) {
+      final queue = _maybeQueue(context);
+      return StreamBuilder<void>(
+        stream: queue?.changes.stream,
+        builder: (context, _) {
+          final uploadCount =
+              queue?.tasks.where((t) => t.kind == TransferKind.upload).length ??
+                  0;
+          final downloadCount = queue?.tasks
+                  .where((t) => t.kind == TransferKind.download)
+                  .length ??
+              0;
+          final isUpload =
+              ui.transferSectionMode == TransferSectionMode.upload;
+          final title = s['transfers_title'] ?? 'Transfers';
+          final uploadLabel = s['upload_tab_upload'] ?? 'Upload';
+          final downloadLabel = s['upload_tab_download'] ?? 'Download';
+          final activeLabel = isUpload
+              ? '$uploadLabel ($uploadCount)'
+              : '$downloadLabel ($downloadCount)';
+          final activeIcon =
+              isUpload ? Icons.upload_rounded : Icons.download_rounded;
+          return Tooltip(
+            message: title,
+            child: Semantics(
+              button: true,
+              child: InkWell(
+                key: const ValueKey('header-transfers-section-picker'),
+                borderRadius: BorderRadius.circular(20),
+                onTap: () => showAppOptionsSheet<TransferSectionMode>(
+                  context,
+                  sheetKey: const ValueKey('header-transfers-section-sheet'),
+                  title: title,
+                  options: [
+                    AppSheetOption<TransferSectionMode>(
+                      optionKey: const ValueKey('transfers-section-opt-upload'),
+                      value: TransferSectionMode.upload,
+                      label: '$uploadLabel ($uploadCount)',
+                      icon: Icons.upload_rounded,
+                      selected: isUpload,
+                    ),
+                    AppSheetOption<TransferSectionMode>(
+                      optionKey:
+                          const ValueKey('transfers-section-opt-download'),
+                      value: TransferSectionMode.download,
+                      label: '$downloadLabel ($downloadCount)',
+                      icon: Icons.download_rounded,
+                      selected: !isUpload,
+                    ),
+                  ],
+                  onSelected: ui.setTransferSectionMode,
+                ),
+                child: _HeaderSectionPill(
+                  icon: activeIcon,
+                  label: activeLabel,
+                  dropdown: true,
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    }
     final (IconData icon, String label) = switch (ui.section) {
       DriveSection.vault when inTrash => (
           Icons.delete_outline_rounded,

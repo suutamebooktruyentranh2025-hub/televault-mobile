@@ -6,6 +6,9 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 /// Parsed intent from a pasted YouTube URL.
 enum YoutubeUrlKind { playlist, video, mixed }
 
+/// User-selected intent when a URL contains both a video ID and a playlist ID.
+enum YoutubeMixedScope { videoOnly, playlist }
+
 class ParsedYoutubeUrl {
   final YoutubeUrlKind kind;
   final String? playlistId;
@@ -173,6 +176,57 @@ ParsedYoutubeUrl parseYoutubeUrl(String rawUrl) {
     return ParsedYoutubeUrl(kind: YoutubeUrlKind.video, videoId: videoId);
   }
   throw FormatException('Could not extract YouTube video or playlist ID: $trimmed');
+}
+
+/// Resolves a parsed YouTube URL to a concrete [YoutubeUrlKind.video] or
+/// [YoutubeUrlKind.playlist]. For [YoutubeUrlKind.mixed], defaults to
+/// [YoutubeMixedScope.videoOnly] so the selected `videoId` is never lost.
+ParsedYoutubeUrl resolveParsedYoutubeScope(
+  ParsedYoutubeUrl parsed, {
+  YoutubeMixedScope mixedScope = YoutubeMixedScope.videoOnly,
+}) {
+  if (parsed.kind == YoutubeUrlKind.mixed) {
+    if (mixedScope == YoutubeMixedScope.playlist && parsed.playlistId != null) {
+      return ParsedYoutubeUrl(
+        kind: YoutubeUrlKind.playlist,
+        playlistId: parsed.playlistId,
+      );
+    }
+    if (parsed.videoId != null) {
+      return ParsedYoutubeUrl(
+        kind: YoutubeUrlKind.video,
+        videoId: parsed.videoId,
+      );
+    }
+  }
+  return parsed;
+}
+
+/// Canonicalizes a YouTube URL according to [mixedScope], stripping tracking
+/// parameters such as `si`, `pp`, `feature`, `index`, and `t`.
+String canonicalizeYoutubeUrl(
+  String rawUrl, {
+  YoutubeMixedScope mixedScope = YoutubeMixedScope.videoOnly,
+}) {
+  final scoped = resolveParsedYoutubeScope(
+    parseYoutubeUrl(rawUrl),
+    mixedScope: mixedScope,
+  );
+  if (scoped.kind == YoutubeUrlKind.playlist && scoped.playlistId != null) {
+    return Uri.https(
+      'www.youtube.com',
+      '/playlist',
+      {'list': scoped.playlistId!},
+    ).toString();
+  }
+  if (scoped.videoId != null) {
+    return Uri.https(
+      'www.youtube.com',
+      '/watch',
+      {'v': scoped.videoId!},
+    ).toString();
+  }
+  throw FormatException('Could not canonicalize YouTube URL: $rawUrl');
 }
 
 /// Pure selector for native passthrough MP4 compatibility (H.264 + AAC),

@@ -4,6 +4,10 @@ import '../models/vault_tree.dart';
 
 enum DriveSection { vault, tags, sharedVaults, transfers, downloads, youtube, settings }
 
+enum YoutubeSectionMode { sync, playlist }
+
+enum TransferSectionMode { upload, download }
+
 enum VaultViewMode { list, grid }
 
 enum VaultSearchScope { allVault, currentFolder }
@@ -12,6 +16,8 @@ enum SearchOrder { relevance, nameAscending, nameDescending }
 
 class DriveUiProvider extends ChangeNotifier {
   DriveSection section = DriveSection.vault;
+  YoutubeSectionMode youtubeSectionMode = YoutubeSectionMode.sync;
+  TransferSectionMode transferSectionMode = TransferSectionMode.upload;
   VaultViewMode viewMode = VaultViewMode.list;
   VaultSortField sortField = VaultSortField.name;
   SortDirection sortDirection = SortDirection.ascending;
@@ -90,6 +96,18 @@ class DriveUiProvider extends ChangeNotifier {
     section = value;
     _resetSearch();
     searchScope = VaultSearchScope.allVault;
+    notifyListeners();
+  }
+
+  void setYoutubeSectionMode(YoutubeSectionMode value) {
+    if (youtubeSectionMode == value) return;
+    youtubeSectionMode = value;
+    notifyListeners();
+  }
+
+  void setTransferSectionMode(TransferSectionMode value) {
+    if (transferSectionMode == value) return;
+    transferSectionMode = value;
     notifyListeners();
   }
 

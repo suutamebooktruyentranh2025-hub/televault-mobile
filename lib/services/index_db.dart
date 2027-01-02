@@ -10,6 +10,7 @@ import '../models/video_player_preferences.dart';
 import '../models/vault_entry.dart';
 import '../models/youtube_sync_models.dart';
 import 'transfer_service.dart';
+import 'youtube/youtube_sync_queue.dart';
 import '../settings/app_settings.dart';
 import '../theme/theme_preset_ids.dart';
 import '../utils/folder_tags.dart';
@@ -1425,6 +1426,77 @@ class IndexDb {
     );
   }
 
+  /// Loads persisted YouTube quick-sync preferences along with whether the
+  /// stored JSON was corrupted and needs user confirmation.
+  Future<({YoutubeQuickPrefs? prefs, bool corrupted})>
+      loadYoutubeQuickPrefs() async {
+    final rows = await _db.query(
+      'kv',
+      where: 'key = ?',
+      whereArgs: ['youtube_quick_prefs_v1'],
+      limit: 1,
+    );
+    if (rows.isEmpty) return (prefs: null, corrupted: false);
+    final raw = rows.first['value'];
+    if (raw is! String) return (prefs: null, corrupted: true);
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        final parsed = YoutubeQuickPrefs.fromJson(decoded);
+        return (prefs: parsed, corrupted: parsed == null);
+      }
+    } on FormatException {
+      return (prefs: null, corrupted: true);
+    }
+    return (prefs: null, corrupted: true);
+  }
+
+  /// Returns the persisted YouTube quick-sync preferences, or `null` if absent/corrupt.
+  Future<YoutubeQuickPrefs?> getYoutubeQuickPrefs() async =>
+      (await loadYoutubeQuickPrefs()).prefs;
+
+  /// Persists YouTube quick-sync preferences into `kv`.
+  Future<void> setYoutubeQuickPrefs(YoutubeQuickPrefs prefs) async {
+    await _db.insert(
+      'kv',
+      {
+        'key': 'youtube_quick_prefs_v1',
+        'value': jsonEncode(prefs.toJson()),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// Returns the set of YouTube video IDs present as direct children of
+  /// [destFolder] matching the exact target encryption suffix (`.mp4` or
+  /// `.mp4.tvenc`) using the `idx_files_path` index.
+  Future<Set<String>> findYoutubeVideoIdsInFolder(
+    String destFolder, {
+    required bool encryptEnabled,
+  }) async {
+    final prefix = normalizeYoutubeDestFolder(destFolder);
+    // Range scan on idx_files_path: '/' (0x2F) followed by '0' (0x30).
+    final upperBound = '${prefix.substring(0, prefix.length - 1)}0';
+    final rows = await _db.query(
+      'files',
+      columns: ['path'],
+      where: 'path >= ? AND path < ?',
+      whereArgs: [prefix, upperBound],
+    );
+    final suffix = encryptEnabled ? '.mp4.tvenc' : '.mp4';
+    final idRe = RegExp(r'\[([\w\-]{6,})\]' + RegExp.escape(suffix) + r'$');
+    final ids = <String>{};
+    for (final row in rows) {
+      final path = row['path'];
+      if (path is! String || !path.startsWith(prefix)) continue;
+      final rest = path.substring(prefix.length);
+      if (rest.isEmpty || rest.contains('/')) continue;
+      final m = idRe.firstMatch(rest);
+      if (m != null) ids.add(m.group(1)!);
+    }
+    return ids;
+  }
+
   /// Returns the last active owned vault chat ID stored in `kv`, or `null`.
   Future<int?> getLastActiveVaultChatId() async {
     final rows = await _db.query(
@@ -1550,5 +1622,61 @@ class IndexDb {
       }
     }
     return (synced: synced, failed: failed, skipped: skipped);
+  }
+
+  static const String _kYoutubePendingQueueKey = 'youtube_pending_queue';
+
+  Future<List<YoutubeSyncRequest>> loadYoutubePendingQueue() async {
+    final rows = await _db.query(
+      'kv',
+      where: 'key = ?',
+      whereArgs: [_kYoutubePendingQueueKey],
+    );
+    if (rows.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(rows.first['value'] as String);
+      if (decoded is! List) {
+        await _db.delete(
+          'kv',
+          where: 'key = ?',
+          whereArgs: [_kYoutubePendingQueueKey],
+        );
+        return const [];
+      }
+      final out = <YoutubeSyncRequest>[];
+      for (final item in decoded) {
+        if (item is Map<String, dynamic>) {
+          final parsed = YoutubeSyncRequest.fromJson(item);
+          if (parsed != null) out.add(parsed);
+        }
+      }
+      return out;
+    } catch (_) {
+      await _db.delete(
+        'kv',
+        where: 'key = ?',
+        whereArgs: [_kYoutubePendingQueueKey],
+      );
+      return const [];
+    }
+  }
+
+  Future<void> saveYoutubePendingQueue(List<YoutubeSyncRequest> requests) async {
+    if (requests.isEmpty) {
+      await _db.delete(
+        'kv',
+        where: 'key = ?',
+        whereArgs: [_kYoutubePendingQueueKey],
+      );
+      return;
+    }
+    await _db.insert(
+      'kv',
+      {
+        'key': _kYoutubePendingQueueKey,
+        'value': jsonEncode([for (final r in requests) r.toJson()]),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 }

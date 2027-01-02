@@ -555,13 +555,23 @@ class VaultService {
     File local,
     String destPath, {
     String? precomputedSha256,
+    int maxSinglePartBytes = defaultMaxSinglePartBytes,
+    bool restartable = true,
   }) {
+    if (maxSinglePartBytes <= 0) {
+      throw ArgumentError.value(
+        maxSinglePartBytes,
+        'maxSinglePartBytes',
+        'Must be greater than 0',
+      );
+    }
     final label = destPath.substring(destPath.lastIndexOf('/') + 1);
     late final TransferTask task;
     task = _attachTaskCallbacks(TransferTask(
       id: 'up:${chatId}_${DateTime.now().microsecondsSinceEpoch}_${++_taskSeq}',
       kind: TransferKind.upload,
       label: label,
+      restartable: restartable,
       localPath: local.path,
       destPath: destPath,
       run: (report) => _runUpload(
@@ -570,9 +580,13 @@ class VaultService {
         destPath,
         report,
         precomputedSha256: precomputedSha256,
+        maxSinglePartBytes: maxSinglePartBytes,
       ),
     ));
-    final done = _enqueue(task, local.length);
+    final done = _enqueue(
+      task,
+      () async => await local.exists() ? await local.length() : 0,
+    );
     return (task, done);
   }
 
@@ -683,6 +697,9 @@ class VaultService {
     }
   }
 
+  static bool isTelegramFilePartsInvalidError(Object error) =>
+      error.toString().toUpperCase().contains('FILE_PARTS_INVALID');
+
   Future<int> _sendDocumentWithBotPool({
     required TransferTask task,
     required File file,
@@ -736,6 +753,9 @@ class VaultService {
           final floodSec = parseFloodWaitSeconds(e);
           if (floodSec != null) {
             lease.reportFlood(floodSec);
+          } else if (isTelegramFilePartsInvalidError(e)) {
+            if (totalBytes == 0) rethrow;
+            break;
           } else if (isBotAccessError(e)) {
             lease.reportInaccessible(chatId, e.toString());
           } else {
@@ -1056,6 +1076,7 @@ class VaultService {
     String destPath,
     ProgressReporter report, {
     String? precomputedSha256,
+    int maxSinglePartBytes = defaultMaxSinglePartBytes,
   }) async {
     if (!await local.exists()) {
       throw FileSystemException('File không tồn tại — thử chọn lại', local.path);
@@ -1064,20 +1085,16 @@ class VaultService {
         ? precomputedSha256
         : await _sha256Of(local, task);
     final fileSize = await local.length();
-    final entry = VaultEntry(
-      messageId: 0,
-      path: destPath,
-      size: fileSize,
-      sha256: sha,
-      mtime: DateTime.now().toUtc(),
-    );
     // Only ordinary uploads may expose a preview to Telegram. TVENC1 and
     // all encrypted parts use their own send path with no thumbnail.
     Directory? scratch;
+    final tempFiles = <File>[];
     ({String path, int width, int height})? thumbnail;
     channel.markUploadPath(destPath);
     try {
-      if (!entry.isEncrypted && isStreamableVideo(entry.name) &&
+      final baseName = destPath.substring(destPath.lastIndexOf('/') + 1);
+      if (isStreamableVideo(baseName) &&
+          !destPath.toLowerCase().endsWith('.tvenc') &&
           !local.path.toLowerCase().endsWith('.tvenc')) {
         try {
           final frame = await task.waitFor(captureUploadFrame(local.uri.toString())
@@ -1098,19 +1115,128 @@ class VaultService {
         }
       }
       task.throwIfCancelled();
-      final messageId = await _sendDocumentWithBotPool(
-        thumbnail: thumbnail,
-        task: task,
-        file: local,
-        captionText: encodeCaption(entry),
-        totalBytes: fileSize,
-        report: report,
-        disableContentTypeDetection: shouldDisableContentTypeDetection(local.path),
-      );
+
+      final int messageId;
+      final VaultEntry entry;
+      if (fileSize <= maxSinglePartBytes) {
+        entry = VaultEntry(
+          messageId: 0,
+          path: destPath,
+          size: fileSize,
+          sha256: sha,
+          mtime: DateTime.now().toUtc(),
+        );
+        messageId = await _sendDocumentWithBotPool(
+          thumbnail: thumbnail,
+          task: task,
+          file: local,
+          captionText: encodeCaption(entry),
+          totalBytes: fileSize,
+          report: report,
+          disableContentTypeDetection: shouldDisableContentTypeDetection(local.path),
+        );
+      } else {
+        final stagingDir = await _resolveEncryptedStagingDir();
+        final parts = <VaultFilePart>[];
+        final raf = await local.open(mode: FileMode.read);
+        try {
+          var offset = 0;
+          var partIndex = 0;
+          while (offset < fileSize) {
+            final partSize = (fileSize - offset) > maxSinglePartBytes
+                ? maxSinglePartBytes
+                : (fileSize - offset);
+            final shardToken = _randomHex16();
+            final shardFile = File(
+              p.join(stagingDir.path, 'payload_${shardToken}_p$partIndex.bin'),
+            );
+            tempFiles.add(shardFile);
+            await _writeSliceToFile(
+              task: task,
+              src: raf,
+              offset: offset,
+              length: partSize,
+              dest: shardFile,
+            );
+            final partOffset = offset;
+            final shardMsgId = await _sendDocumentWithBotPool(
+              task: task,
+              isPart: true,
+              file: shardFile,
+              captionText: encodePartCaption(0, partIndex),
+              totalBytes: partSize,
+              disableContentTypeDetection: true,
+              report: (frac, {int? bytesDone, int? bytesTotal}) {
+                if (fileSize > 0) {
+                  final overall =
+                      (partOffset + (frac.clamp(0, 1) * partSize)).round();
+                  report(
+                    (overall / fileSize).clamp(0, 1) * 0.95,
+                    bytesDone: overall,
+                    bytesTotal: fileSize,
+                  );
+                }
+              },
+            );
+            parts.add(VaultFilePart(
+              messageId: shardMsgId,
+              offset: offset,
+              size: partSize,
+            ));
+            if (await shardFile.exists()) {
+              await shardFile.delete();
+            }
+            offset += partSize;
+            partIndex++;
+          }
+        } finally {
+          await raf.close();
+        }
+
+        final manifestPlaceholder = File(
+          p.join(stagingDir.path, 'payload_${_randomHex16()}_manifest.bin'),
+        );
+        tempFiles.add(manifestPlaceholder);
+        await manifestPlaceholder.writeAsBytes(const <int>[0]);
+        entry = VaultEntry(
+          messageId: 0,
+          path: destPath,
+          size: fileSize,
+          sha256: sha,
+          mtime: DateTime.now().toUtc(),
+          parts: parts,
+        );
+        messageId = await _sendDocumentWithBotPool(
+          task: task,
+          thumbnail: thumbnail,
+          file: manifestPlaceholder,
+          captionText: encodeCaption(entry),
+          totalBytes: 1,
+          disableContentTypeDetection: true,
+          report: (frac, {int? bytesDone, int? bytesTotal}) {
+            report(
+              0.95 + frac.clamp(0, 1) * 0.05,
+              bytesDone: fileSize,
+              bytesTotal: fileSize,
+            );
+          },
+        );
+      }
+
       await db.upsert(entry.copyWith(messageId: messageId));
       channel.changes.add(null);
+      if (fileSize > maxSinglePartBytes) {
+        report(1, bytesDone: fileSize, bytesTotal: fileSize);
+      }
     } finally {
       channel.clearUploadPath(destPath);
+      for (final f in tempFiles) {
+        try {
+          if (await f.exists()) {
+            await f.delete();
+          }
+        } catch (_) {}
+      }
       if (scratch != null) {
         try {
           await scratch.delete(recursive: true);

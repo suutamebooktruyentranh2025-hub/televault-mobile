@@ -41,6 +41,110 @@ String buildYoutubeVideoFileName(String title, String videoId) {
   return '$safeTitle [$safeId].mp4';
 }
 
+/// Persisted quick-sync defaults for the YouTube tab (stored per account DB).
+class YoutubeQuickPrefs {
+  final int targetChatId;
+  final int preferredQuality;
+  final bool encryptEnabled;
+  final String? customVideoFolder;
+  final String? customPlaylistFolder;
+
+  const YoutubeQuickPrefs({
+    required this.targetChatId,
+    this.preferredQuality = 1080,
+    this.encryptEnabled = false,
+    this.customVideoFolder,
+    this.customPlaylistFolder,
+  });
+
+  String resolveVideoFolder() {
+    final custom = customVideoFolder?.trim() ?? '';
+    if (custom.isNotEmpty) return normalizeYoutubeDestFolder(custom);
+    return kYoutubeSingleVideosFolder;
+  }
+
+  String resolvePlaylistFolder(String title) {
+    final custom = customPlaylistFolder?.trim() ?? '';
+    if (custom.isNotEmpty) return normalizeYoutubeDestFolder(custom);
+    return defaultYoutubePlaylistFolder(title);
+  }
+
+  YoutubeQuickPrefs copyWith({
+    int? targetChatId,
+    int? preferredQuality,
+    bool? encryptEnabled,
+    String? customVideoFolder,
+    bool clearCustomVideoFolder = false,
+    String? customPlaylistFolder,
+    bool clearCustomPlaylistFolder = false,
+  }) =>
+      YoutubeQuickPrefs(
+        targetChatId: targetChatId ?? this.targetChatId,
+        preferredQuality: preferredQuality ?? this.preferredQuality,
+        encryptEnabled: encryptEnabled ?? this.encryptEnabled,
+        customVideoFolder: clearCustomVideoFolder
+            ? null
+            : (customVideoFolder ?? this.customVideoFolder),
+        customPlaylistFolder: clearCustomPlaylistFolder
+            ? null
+            : (customPlaylistFolder ?? this.customPlaylistFolder),
+      );
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'targetChatId': targetChatId,
+        'preferredQuality': preferredQuality,
+        'encryptEnabled': encryptEnabled,
+        if (customVideoFolder != null && customVideoFolder!.trim().isNotEmpty)
+          'customVideoFolder': normalizeYoutubeDestFolder(customVideoFolder!),
+        if (customPlaylistFolder != null &&
+            customPlaylistFolder!.trim().isNotEmpty)
+          'customPlaylistFolder':
+              normalizeYoutubeDestFolder(customPlaylistFolder!),
+      };
+
+  static YoutubeQuickPrefs? fromJson(Map<String, dynamic> json) {
+    final chatIdRaw = json['targetChatId'];
+    if (chatIdRaw is! num) return null;
+    final qualityRaw = json['preferredQuality'];
+    final quality = qualityRaw is num ? qualityRaw.toInt() : 1080;
+    const allowedQualities = {1080, 720, 480, 360};
+    final rawVideoFolder = json['customVideoFolder'];
+    final rawPlaylistFolder = json['customPlaylistFolder'];
+    return YoutubeQuickPrefs(
+      targetChatId: chatIdRaw.toInt(),
+      preferredQuality: allowedQualities.contains(quality) ? quality : 1080,
+      encryptEnabled: json['encryptEnabled'] == true,
+      customVideoFolder: rawVideoFolder is String && rawVideoFolder.trim().isNotEmpty
+          ? normalizeYoutubeDestFolder(rawVideoFolder)
+          : null,
+      customPlaylistFolder:
+          rawPlaylistFolder is String && rawPlaylistFolder.trim().isNotEmpty
+              ? normalizeYoutubeDestFolder(rawPlaylistFolder)
+              : null,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is YoutubeQuickPrefs &&
+            other.targetChatId == targetChatId &&
+            other.preferredQuality == preferredQuality &&
+            other.encryptEnabled == encryptEnabled &&
+            other.customVideoFolder == customVideoFolder &&
+            other.customPlaylistFolder == customPlaylistFolder);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        targetChatId,
+        preferredQuality,
+        encryptEnabled,
+        customVideoFolder,
+        customPlaylistFolder,
+      );
+}
+
 class YoutubePlaylistRecord {
   final String playlistId;
   final String url;

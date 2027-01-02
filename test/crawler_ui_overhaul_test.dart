@@ -383,15 +383,19 @@ void main() {
     expect(find.text('finished_file.pdf'), findsOneWidget);
     expect(find.text('broken_file.pdf'), findsOneWidget);
 
-    // Filter by Failed
-    await tester.tap(find.text(h.settings.t('transfers_filter_failed')));
-    await tester.pump();
+    // Filter by Failed via bottom sheet
+    await tester.tap(find.byKey(const ValueKey('transfers-filter-btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('transfers-filter-opt-failed')));
+    await tester.pumpAndSettle();
     expect(find.text('finished_file.pdf'), findsNothing);
     expect(find.text('broken_file.pdf'), findsOneWidget);
 
     // Reset filter to All and clear finished
-    await tester.tap(find.text(h.settings.t('transfers_filter_all')));
-    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('transfers-filter-btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('transfers-filter-opt-all')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey<String>('transfers_clear_finished_btn')));
     await tester.pump();
 
