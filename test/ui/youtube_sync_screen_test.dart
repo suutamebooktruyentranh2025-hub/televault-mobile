@@ -26,6 +26,7 @@ import '../helpers/test_db.dart';
 
 class _StubEngine implements YoutubeDownloaderEngine {
   Completer<void>? downloadGate;
+  bool downloadReached = false;
   Object? downloadError;
   YoutubeSourceInfo? inspectOverride;
   List<YoutubeVideoItem>? playlistVideosOverride;
@@ -94,6 +95,7 @@ class _StubEngine implements YoutubeDownloaderEngine {
     if (gate != null && !gate.isCompleted) {
       final partial = (ref.sizeBytes * partialRatio).round();
       onProgress?.call(partial, ref.sizeBytes);
+      downloadReached = true;
       await gate.future;
     }
     await dest.writeAsBytes(List<int>.filled(ref.sizeBytes, 1));
@@ -115,6 +117,20 @@ class _StubMuxer implements MediaMuxer {
       const [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70],
     );
   }
+}
+
+Future<void> _waitForCondition(
+  WidgetTester tester,
+  FutureOr<bool> Function() predicate, {
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  await tester.runAsync(() async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      if (await predicate()) return;
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+  });
 }
 
 void main() {
@@ -259,8 +275,11 @@ void main() {
       await tester.ensureVisible(find.text('Save playlist'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Save playlist'));
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      await _waitForCondition(
+        tester,
+        () async =>
+            service.playlists.isNotEmpty &&
+            (await service.loadQuickPrefs()).prefs?.targetChatId == -200,
       );
       await tester.pumpAndSettle();
 
@@ -346,6 +365,7 @@ void main() {
       final settings = AppSettingsProvider();
       await settings.setLocale(AppLocale.en);
       engine.downloadGate = Completer<void>();
+      engine.downloadReached = false;
 
       await tester.pumpWidget(
         ChangeNotifierProvider.value(
@@ -374,8 +394,8 @@ void main() {
           preferredQuality: 1080,
           encryptEnabled: false,
         );
-        await Future<void>.delayed(const Duration(milliseconds: 50));
       });
+      await _waitForCondition(tester, () => engine.downloadReached);
       await tester.pump();
 
       // Sequential video-first download: 64 * 0.5 = 32 B out of 96 B total
@@ -673,9 +693,7 @@ void main() {
       );
 
       engine.downloadGate!.complete();
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 50)),
-      );
+      await _waitForCondition(tester, () => !service.hasPendingWork);
       await tester.pump();
       expect(tester.takeException(), isNull);
     },
@@ -805,10 +823,11 @@ void main() {
       await tester.pumpAndSettle();
 
       Future<void>? syncFuture;
+      engine.downloadReached = false;
       await tester.runAsync(() async {
         syncFuture = service.syncPlaylist('PL_JUMP_1');
-        await Future<void>.delayed(const Duration(milliseconds: 50));
       });
+      await _waitForCondition(tester, () => engine.downloadReached);
       await tester.pump();
 
       // Running badge appears and tapping it jumps to Sync view with active thumb
@@ -950,8 +969,9 @@ void main() {
       final saveBtn = find.byKey(const ValueKey('youtube-quick-prefs-save-btn'));
       await tester.ensureVisible(saveBtn);
       await tester.tap(saveBtn);
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      await _waitForCondition(
+        tester,
+        () async => (await service.loadQuickPrefs()).prefs?.targetChatId == -200,
       );
       await tester.pumpAndSettle();
 
@@ -1023,10 +1043,11 @@ void main() {
       await tester.pump();
 
       Future<void>? syncFuture;
+      engine.downloadReached = false;
       await tester.runAsync(() async {
         syncFuture = service.syncPlaylist('PL_LIST_3');
-        await Future<void>.delayed(const Duration(milliseconds: 50));
       });
+      await _waitForCondition(tester, () => engine.downloadReached);
       await tester.pump();
 
       expect(
@@ -1250,10 +1271,11 @@ void main() {
       expect((syncCenter.dy - retryCenter.dy).abs(), lessThan(4.0));
 
       Future<void>? syncFuture;
+      engine.downloadReached = false;
       await tester.runAsync(() async {
         syncFuture = service.syncPlaylist('PL_REDESIGN');
-        await Future<void>.delayed(const Duration(milliseconds: 50));
       });
+      await _waitForCondition(tester, () => engine.downloadReached);
       await tester.pump();
 
       // Switch back to Playlist view while syncing to check inline progress bar
